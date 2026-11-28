@@ -2108,9 +2108,12 @@ type scenarioReport struct {
 	// DuplicateRanges groups the lines that arrived twice, with when the
 	// first copy and the second copy arrived.
 	DuplicateRanges []duplicateRange `json:"duplicate_ranges,omitempty"`
-	Failures        []string         `json:"failures,omitempty"`
-	Notes           []string         `json:"notes,omitempty"`
-	HealthTrail     []string         `json:"health_trail,omitempty"`
+	// RepeatOrigins says which sender brought each copy of the lines that
+	// arrived twice, when the receiver tracks posts (RECEIVER_TRACK_POSTS).
+	RepeatOrigins []repeatOrigin `json:"repeat_origins,omitempty"`
+	Failures      []string       `json:"failures,omitempty"`
+	Notes         []string       `json:"notes,omitempty"`
+	HealthTrail   []string       `json:"health_trail,omitempty"`
 	// Timeline is the receiver's count of arrivals per 100 ms, so that a
 	// delivery gap can be measured again after the run.
 	Timeline *receiverTimeline `json:"timeline,omitempty"`
@@ -2332,6 +2335,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	rep.Unique = worst.Unique
 	rep.Received = worst.Received
 	rep.DuplicateRanges = worst.DuplicateRanges
+	rep.RepeatOrigins = worst.RepeatOrigins
 	for _, res := range recvResults {
 		rep.CutLines += res.CutLines
 	}
@@ -2615,6 +2619,9 @@ type receiverResult struct {
 	SeqCheck    *seqCheckResult `json:"seqcheck,omitempty"`
 	// DuplicateRanges groups the lines that arrived at this receiver twice.
 	DuplicateRanges []duplicateRange `json:"duplicate_ranges,omitempty"`
+	// RepeatOrigins groups them by the posts that brought their copies, when
+	// the receiver tracks posts (RECEIVER_TRACK_POSTS).
+	RepeatOrigins []repeatOrigin `json:"repeat_origins,omitempty"`
 }
 
 // describe names the receiver in a sentence.
@@ -2669,6 +2676,14 @@ func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64
 				}
 				fmt.Printf("    duplicates conn %d seq %d-%d: sent %s, the copy arrived %s after the first\n",
 					dr.Conn, dr.FromSeq, dr.ToSeq, dr.Sent.UTC().Format("15:04:05.000"), fmtMs(dr.CopyAfterMs))
+			}
+			res.RepeatOrigins = summarizeOrigins(d, nodeNames(sr.containers), 100)
+			for i, o := range res.RepeatOrigins {
+				if i == 12 {
+					fmt.Printf("    … %d pairs of posts in all, see repeat_origins in the report\n", len(res.RepeatOrigins))
+					break
+				}
+				fmt.Printf("    %s\n", o.describe())
 			}
 		}
 	}
@@ -3086,11 +3101,140 @@ func bucketAtOrAfter(tl receiverTimeline, t time.Time) int {
 	return int((off + b - 1) / b)
 }
 
-// duplicatesView is the receiver's /duplicates answer.
+// duplicatesView is the receiver's /duplicates answer. Origins and Posts are
+// there when the receiver tracks posts (RECEIVER_TRACK_POSTS).
 type duplicatesView struct {
 	Count     int64       `json:"count"`
 	Samples   []dupSample `json:"samples"`
 	Truncated bool        `json:"truncated"`
+	Origins   []dupOrigin `json:"origins"`
+	Posts     []dupPost   `json:"posts"`
+}
+
+// dupOrigin counts the lines that came again in one pair of posts: the post
+// that first brought them (0 when it is not known), and the post of the copy.
+type dupOrigin struct {
+	FirstPost int64  `json:"first_post"`
+	Post      int64  `json:"post"`
+	Kind      string `json:"kind"`
+	Lines     int64  `json:"lines"`
+}
+
+// dupPost is one post that the receiver numbered: who sent it, when it
+// arrived, its lines, how many of them had come before, and the span of their
+// send times.
+type dupPost struct {
+	ID        int64  `json:"id"`
+	From      string `json:"from"`
+	Name      string `json:"name"`
+	AtNs      int64  `json:"at_ns"`
+	Lines     int64  `json:"lines"`
+	Again     int64  `json:"again"`
+	MinSentNs int64  `json:"min_sent_ns"`
+	MaxSentNs int64  `json:"max_sent_ns"`
+}
+
+// repeatOrigin counts the lines that came again in one pair of posts. First is
+// the post that first brought them, nil when the receiver does not know it, and
+// Again the post of the copy. Kind is "repeat" for a copy that the subject
+// delivered twice and "resend" for one that the client sent again.
+type repeatOrigin struct {
+	Kind  string      `json:"kind,omitempty"`
+	Lines int64       `json:"lines"`
+	First *postReport `json:"first,omitempty"`
+	Again postReport  `json:"again"`
+}
+
+// postReport is one post in the report: its number at the receiver, its
+// sender, when it arrived, its lines and how many of them had come before, and
+// when the client sent its first and its last line.
+type postReport struct {
+	ID        int64     `json:"id"`
+	Sender    string    `json:"sender"`
+	At        time.Time `json:"at"`
+	Lines     int64     `json:"lines"`
+	Again     int64     `json:"again"`
+	FirstSent time.Time `json:"first_sent,omitzero"`
+	LastSent  time.Time `json:"last_sent,omitzero"`
+}
+
+// nodeNames maps each address of the node containers to the node's name, "node
+// 1" for the first. A container that does not run has no address, and a node
+// that a step restarted may have had another one earlier in the run: a post
+// from such an address keeps the receiver's name for it.
+func nodeNames(containers []string) map[string]string {
+	names := map[string]string{}
+	for i, c := range containers {
+		out, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", c).Output()
+		if err != nil {
+			continue
+		}
+		for _, addr := range strings.Fields(string(out)) {
+			names[addr] = fmt.Sprintf("node %d", i+1)
+		}
+	}
+	return names
+}
+
+// summarizeOrigins turns the receiver's pairs of posts into the report's, the
+// most lines first, at most limit of them. names maps a sender's address to a
+// node's name (nodeNames). A sender that it does not name keeps the name the
+// receiver found, or its address.
+func summarizeOrigins(d duplicatesView, names map[string]string, limit int) []repeatOrigin {
+	posts := make(map[int64]postReport, len(d.Posts))
+	for _, p := range d.Posts {
+		sender := names[p.From]
+		if sender == "" {
+			sender = p.Name
+		}
+		if sender == "" {
+			sender = p.From
+		}
+		r := postReport{ID: p.ID, Sender: sender, At: time.Unix(0, p.AtNs).UTC(), Lines: p.Lines, Again: p.Again}
+		if p.MinSentNs > 0 {
+			r.FirstSent = time.Unix(0, p.MinSentNs).UTC()
+		}
+		if p.MaxSentNs > 0 {
+			r.LastSent = time.Unix(0, p.MaxSentNs).UTC()
+		}
+		posts[p.ID] = r
+	}
+	var out []repeatOrigin
+	for _, o := range d.Origins {
+		if len(out) == limit {
+			break
+		}
+		again, ok := posts[o.Post]
+		if !ok {
+			continue
+		}
+		ro := repeatOrigin{Kind: o.Kind, Lines: o.Lines, Again: again}
+		if first, ok := posts[o.FirstPost]; ok {
+			ro.First = &first
+		}
+		out = append(out, ro)
+	}
+	return out
+}
+
+// describe says in one line which posts brought the two copies.
+func (o repeatOrigin) describe() string {
+	at := func(p postReport) string {
+		s := fmt.Sprintf("post %d from %s at %s", p.ID, p.Sender, p.At.Format("15:04:05.000"))
+		if !p.FirstSent.IsZero() {
+			s += fmt.Sprintf(" (%d lines sent %s to %s)", p.Lines, p.FirstSent.Format("15:04:05.0"), p.LastSent.Format("15:04:05.0"))
+		}
+		return s
+	}
+	kind := "duplicate"
+	if o.Kind != "" {
+		kind = o.Kind
+	}
+	first := "a post the receiver does not know"
+	if o.First != nil {
+		first = at(*o.First)
+	}
+	return fmt.Sprintf("%d %s lines came first in %s, and again in %s", o.Lines, kind, first, at(o.Again))
 }
 
 // dupSample is one arrival of a line that had arrived before. FirstNs is

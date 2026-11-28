@@ -34,6 +34,15 @@ package main
 // /timeline counts arrivals in 100 ms buckets, which shows when delivery
 // stalled and when it came back. /duplicates lists the lines that arrived
 // more than once, with the time of each copy.
+//
+// With RECEIVER_TRACK_POSTS on, the tracker also says who sent each copy. It
+// numbers each HTTP request that brings lines (a post), and keeps the post's
+// sender, its arrival time, and the send times of its lines. For each line, it
+// keeps the post that first brought it. For each line that comes again, it
+// counts the pair of posts: the one that first brought the line, and the one
+// that brought it again (/duplicates, origins). So a case with several subject
+// nodes can tell which node sent each copy of a repeat, and when. It costs 4
+// bytes for each line, so it is off by default.
 
 import (
 	"encoding/json"
@@ -53,6 +62,9 @@ type seqConn struct {
 	bits   []uint64
 	count  int64
 	maxSeq int64
+	// first holds, for each SEQ, the post that first brought the line, or 0
+	// when no post is known (RECEIVER_TRACK_POSTS)
+	first []uint32
 }
 
 type latSample struct {
@@ -71,7 +83,47 @@ type dupSample struct {
 	SentNs  int64  `json:"sent_ns,omitempty"`
 	FirstNs int64  `json:"first_ns,omitempty"` // first arrival, when it is known
 	AtNs    int64  `json:"at_ns"`
+	// Post is the post that brought this copy, and FirstPost the one that
+	// first brought the line, when posts are tracked and known
+	Post      int64 `json:"post,omitempty"`
+	FirstPost int64 `json:"first_post,omitempty"`
 }
+
+// postInfo is one post that brought lines (RECEIVER_TRACK_POSTS): its
+// sender's address, and its name when the receiver could look it up, when the
+// post arrived, how many lines it brought and how many of them had come
+// before, and the span of the send times that the generator stamped on its
+// lines.
+type postInfo struct {
+	ID        int64  `json:"id"`
+	From      string `json:"from"`
+	Name      string `json:"name,omitempty"`
+	AtNs      int64  `json:"at_ns"`
+	Lines     int64  `json:"lines"`
+	Again     int64  `json:"again"`
+	MinSentNs int64  `json:"min_sent_ns,omitempty"`
+	MaxSentNs int64  `json:"max_sent_ns,omitempty"`
+}
+
+// originKey names the pair of posts of a line that came again: the post that
+// first brought it (0 when unknown), the post of the copy, and whether the copy
+// is a repeat or a resend (see above).
+type originKey struct {
+	first, again int64
+	kind         string
+}
+
+// origin counts the lines that came again in one pair of posts.
+type origin struct {
+	FirstPost int64  `json:"first_post"`
+	Post      int64  `json:"post"`
+	Kind      string `json:"kind,omitempty"`
+	Lines     int64  `json:"lines"`
+}
+
+// maxPosts bounds the posts the tracker numbers. A later post counts its
+// lines as before, with no post.
+const maxPosts = 200_000
 
 // maxDupSamples bounds the duplicates the tracker remembers one by one. It
 // counts every duplicate either way.
@@ -105,6 +157,14 @@ type seqTracker struct {
 	// sampleEvery keeps the latency of the lines whose SEQ is a multiple of
 	// it. 1 keeps every line's.
 	sampleEvery int64
+	// trackPosts is RECEIVER_TRACK_POSTS. posts are the numbered posts, the
+	// post with ID n at n-1, postsFull counts the posts that came after
+	// maxPosts, and origins counts the lines that came again by their pair of
+	// posts.
+	trackPosts bool
+	posts      []postInfo
+	postsFull  int64
+	origins    map[originKey]int64
 }
 
 // seqKey names one line: its CONN and its SEQ.
@@ -115,6 +175,34 @@ type seqKey struct{ conn, seq int64 }
 func newSeqTracker(sampleEvery int64) *seqTracker {
 	return &seqTracker{conns: map[int64]*seqConn{}, sampleEvery: max(sampleEvery, 1),
 		firstTry: map[seqKey]int64{}, tries: map[seqKey]uint64{}}
+}
+
+// trackPostsToo has the tracker keep who sent each post (RECEIVER_TRACK_POSTS).
+func (t *seqTracker) trackPostsToo() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.trackPosts = true
+	if t.origins == nil {
+		t.origins = map[originKey]int64{}
+	}
+}
+
+// openPost numbers a post from the address from that arrived at now, and
+// answers its ID. It answers 0 when posts are not tracked, or after maxPosts
+// posts. The lines of the post go to recordIn with the ID.
+func (t *seqTracker) openPost(from string, now int64) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.trackPosts {
+		return 0
+	}
+	if len(t.posts) >= maxPosts {
+		t.postsFull++
+		return 0
+	}
+	t.posts = append(t.posts, postInfo{ID: int64(len(t.posts)) + 1, From: from, AtNs: now})
+	lookUpSender(from)
+	return int64(len(t.posts))
 }
 
 // parseSeqLine finds "CONN=<id> SEQ=<n>" and an optional " TS=<ns>" after it.
@@ -187,6 +275,12 @@ func (t *seqTracker) recordCut(now int64) {
 
 // record notes one received line that arrived at now (unix nanos).
 func (t *seqTracker) record(line []byte, now int64) {
+	t.recordIn(line, now, 0)
+}
+
+// recordIn notes one received line that arrived at now (unix nanos), in the
+// post with the ID post, or in no known post when post is 0.
+func (t *seqTracker) recordIn(line []byte, now, post int64) {
 	conn, seq, ts, try, ok := parseSeqLineTry(line)
 
 	t.mu.Lock()
@@ -199,6 +293,15 @@ func (t *seqTracker) record(line []byte, now int64) {
 	if !ok || seq < 0 {
 		t.unparsed++
 		return
+	}
+	var p *postInfo
+	if post > 0 && post <= int64(len(t.posts)) {
+		p = &t.posts[post-1]
+		p.Lines++
+		if ts > 0 && (p.MinSentNs == 0 || ts < p.MinSentNs) {
+			p.MinSentNs = ts
+		}
+		p.MaxSentNs = max(p.MaxSentNs, ts)
 	}
 	c := t.conns[conn]
 	if c == nil {
@@ -217,10 +320,26 @@ func (t *seqTracker) record(line []byte, now int64) {
 	if c.bits[word]&(1<<bit) != 0 {
 		t.dups++
 		kind := t.classify(seqKey{conn, seq}, try)
+		var first int64
+		if p != nil {
+			p.Again++
+			if seq < int64(len(c.first)) {
+				first = int64(c.first[seq])
+			}
+			t.origins[originKey{first: first, again: post, kind: kind}]++
+		}
 		if len(t.dupList) < maxDupSamples {
-			t.dupList = append(t.dupList, dupSample{Conn: conn, Seq: seq, Try: try, Kind: kind, SentNs: ts, AtNs: now})
+			t.dupList = append(t.dupList, dupSample{Conn: conn, Seq: seq, Try: try, Kind: kind, SentNs: ts, AtNs: now, Post: post, FirstPost: first})
 		}
 		return
+	}
+	if p != nil {
+		if int64(len(c.first)) <= seq {
+			grown := make([]uint32, seq+1+seq/2)
+			copy(grown, c.first)
+			c.first = grown
+		}
+		c.first[seq] = uint32(post)
 	}
 	if try > 1 {
 		t.firstTry[seqKey{conn, seq}] = try
@@ -439,6 +558,12 @@ type duplicatesView struct {
 	Count     int64       `json:"count"`
 	Samples   []dupSample `json:"samples"`
 	Truncated bool        `json:"truncated,omitempty"`
+	// Origins counts every line that came again by its pair of posts, the
+	// most lines first, and Posts lists the posts that they name, by ID
+	// (RECEIVER_TRACK_POSTS). PostsUntracked counts the posts after maxPosts.
+	Origins        []origin   `json:"origins,omitempty"`
+	Posts          []postInfo `json:"posts,omitempty"`
+	PostsUntracked int64      `json:"posts_untracked,omitempty"`
 }
 
 // duplicates lists the lines that arrived again, with the time each one
@@ -447,8 +572,29 @@ type duplicatesView struct {
 func (t *seqTracker) duplicates() duplicatesView {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := duplicatesView{Count: t.dups, Samples: append([]dupSample(nil), t.dupList...)}
+	out := duplicatesView{Count: t.dups, Samples: append([]dupSample(nil), t.dupList...), PostsUntracked: t.postsFull}
 	out.Truncated = t.dups > int64(len(out.Samples))
+	named := map[int64]bool{}
+	for k, n := range t.origins {
+		out.Origins = append(out.Origins, origin{FirstPost: k.first, Post: k.again, Kind: k.kind, Lines: n})
+		named[k.first], named[k.again] = true, true
+	}
+	sort.Slice(out.Origins, func(i, j int) bool {
+		a, b := out.Origins[i], out.Origins[j]
+		if a.Lines != b.Lines {
+			return a.Lines > b.Lines
+		}
+		if a.Post != b.Post {
+			return a.Post < b.Post
+		}
+		return a.FirstPost < b.FirstPost
+	})
+	for _, p := range t.posts {
+		if named[p.ID] {
+			p.Name = senderName(p.From)
+			out.Posts = append(out.Posts, p)
+		}
+	}
 	if len(out.Samples) == 0 {
 		return out
 	}

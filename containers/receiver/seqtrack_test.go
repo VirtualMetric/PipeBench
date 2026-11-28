@@ -391,3 +391,65 @@ func TestLinesWithoutMarksSayNothingOfTries(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 }
+
+// TestADuplicateSaysWhichPostsBroughtItsCopies checks RECEIVER_TRACK_POSTS:
+// /duplicates names, for each line that came again, the post that first
+// brought it and the post of the copy, with each post's sender, so a case with
+// several subject nodes can tell which node sent each copy (VM-8884). Lines
+// that came once name no post, and a tracker without the setting names none.
+func TestADuplicateSaysWhichPostsBroughtItsCopies(t *testing.T) {
+	saved := seqTrack
+	t.Cleanup(func() { seqTrack = saved })
+	line := func(seq int) string { return fmt.Sprintf("CONN=0 SEQ=%d TS=%d TRY=1 pad", seq, 100+seq) }
+	post := func(h http.Handler, from, path, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.RemoteAddr = from
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s answered %d", path, rec.Code)
+		}
+	}
+
+	seqTrack = newSeqTracker(1)
+	seqTrack.trackPostsToo()
+	h := newHTTPReceiveHandler(config{}, &counters{}, newValidator())
+	post(h, "192.0.2.2:4100", "/", line(0)+"\n"+line(1)+"\n"+line(2)+"\n")              // post 1, node 2
+	post(h, "192.0.2.1:4200", "/", line(3)+"\n")                                        // post 2, node 1
+	post(h, "192.0.2.1:4200", "/", line(1)+"\n"+line(2)+"\n"+line(3)+"\n"+line(4)+"\n") // post 3, node 1
+	post(h, "192.0.2.3:4300", "/logs/_bulk", `{"create":{}}`+"\n"+line(2)+"\n")         // post 4, node 3
+
+	d := seqTrack.duplicates()
+	want := []origin{
+		{FirstPost: 1, Post: 3, Kind: "repeat", Lines: 2},
+		{FirstPost: 2, Post: 3, Kind: "repeat", Lines: 1},
+		{FirstPost: 1, Post: 4, Kind: "repeat", Lines: 1},
+	}
+	if fmt.Sprint(d.Origins) != fmt.Sprint(want) {
+		t.Fatalf("origins %+v, want %+v", d.Origins, want)
+	}
+	from := map[int64]string{}
+	for _, p := range d.Posts {
+		from[p.ID] = p.From
+		if p.ID == 3 && (p.Lines != 4 || p.Again != 3 || p.MinSentNs != 101 || p.MaxSentNs != 104) {
+			t.Errorf("post 3 is %+v, want 4 lines, 3 again, sent 101 to 104", p)
+		}
+	}
+	if fmt.Sprint(from) != "map[1:192.0.2.2 2:192.0.2.1 3:192.0.2.1 4:192.0.2.3]" {
+		t.Errorf("the posts came from %v", from)
+	}
+	for _, s := range d.Samples {
+		if s.Post == 0 || s.FirstPost == 0 {
+			t.Errorf("a sample names no post: %+v", s)
+		}
+	}
+
+	seqTrack = newSeqTracker(1)
+	h = newHTTPReceiveHandler(config{}, &counters{}, newValidator())
+	post(h, "192.0.2.2:4100", "/", line(0)+"\n")
+	post(h, "192.0.2.1:4200", "/", line(0)+"\n")
+	if d := seqTrack.duplicates(); d.Count != 1 || len(d.Origins) != 0 || len(d.Posts) != 0 {
+		t.Errorf("without RECEIVER_TRACK_POSTS, /duplicates says %+v", d)
+	}
+}
