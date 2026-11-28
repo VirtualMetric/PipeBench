@@ -50,6 +50,11 @@ type config struct {
 	// (RECEIVER_LATENCY_SAMPLE_EVERY), so that a throughput case does not
 	// fill the receiver's memory with samples. Default 1: every line.
 	LatencySampleEvery int64
+
+	// TrackPosts has the sequence tracker keep who sent each HTTP post, so that
+	// /duplicates says which sender brought each copy of a line
+	// (RECEIVER_TRACK_POSTS, seqtrack.go). Default off: it costs 4 bytes a line.
+	TrackPosts bool
 }
 
 // cutLines counts the pieces of a line that arrived, on every connection.
@@ -565,6 +570,9 @@ func main() {
 	val := newValidator()
 	if cfg.TrackSeq {
 		seqTrack = newSeqTracker(cfg.LatencySampleEvery)
+		if cfg.TrackPosts {
+			seqTrack.trackPostsToo()
+		}
 	}
 	if expr := os.Getenv("RECEIVER_TRACK_KEYS"); expr != "" {
 		kt, err := newKeyTracker(expr)
@@ -834,12 +842,26 @@ func receiveFile(cfg config, cnt *counters, val *validator) error {
 // is set. Every input that counts lines calls it, so a tracked line counts as
 // arrived whichever way it came in.
 func trackSeq(line []byte) {
+	trackSeqIn(line, 0)
+}
+
+// trackSeqIn is trackSeq for a line of the post with the ID post (openPost).
+func trackSeqIn(line []byte, post int64) {
 	if seqTrack != nil {
-		seqTrack.record(line, time.Now().UnixNano())
+		seqTrack.recordIn(line, time.Now().UnixNano(), post)
 	}
 	if keyTrack != nil {
 		keyTrack.record(line)
 	}
+}
+
+// openPost numbers the HTTP request r for the sequence tracker, when it keeps
+// who sent each post (RECEIVER_TRACK_POSTS), and answers its ID, or 0.
+func openPost(r *http.Request) int64 {
+	if seqTrack == nil {
+		return 0
+	}
+	return seqTrack.openPost(postSender(r.RemoteAddr), time.Now().UnixNano())
 }
 
 // trackCut counts a piece of a line, and tells the sequence tracker about it. The
@@ -887,6 +909,7 @@ func newHTTPReceiveHandler(cfg config, cnt *counters, val *validator) http.Handl
 		}
 		content := strings.TrimRight(string(body), "\n")
 		if content != "" {
+			post := openPost(r)
 			lines := strings.Split(content, "\n")
 			for _, l := range lines {
 				lineBytes := []byte(l)
@@ -894,7 +917,7 @@ func newHTTPReceiveHandler(cfg config, cnt *counters, val *validator) http.Handl
 				if needsValidation {
 					val.recordLine(lineBytes, cfg)
 				}
-				trackSeq(lineBytes)
+				trackSeqIn(lineBytes, post)
 			}
 		} else {
 			httpShard.bytes.Add(int64(len(body)))
@@ -922,6 +945,7 @@ func newHTTPReceiveHandler(cfg config, cnt *counters, val *validator) http.Handl
 		}
 		content := strings.TrimRight(string(body), "\n")
 		if content != "" {
+			post := openPost(r)
 			lines := strings.Split(content, "\n")
 			for i, l := range lines {
 				// Skip action/metadata lines (even-indexed: 0, 2, 4, …)
@@ -933,7 +957,7 @@ func newHTTPReceiveHandler(cfg config, cnt *counters, val *validator) http.Handl
 				if needsValidation {
 					val.recordLine(lineBytes, cfg)
 				}
-				trackSeq(lineBytes)
+				trackSeqIn(lineBytes, post)
 			}
 		}
 		// Respond with a minimal ES-compatible bulk response
@@ -1183,6 +1207,7 @@ func loadConfig() config {
 		RecordArrivalTimes: getEnvBool("RECEIVER_RECORD_ARRIVAL_TIMES", false),
 		TrackSeq:           getEnvBool("RECEIVER_TRACK_SEQ", false),
 		LatencySampleEvery: int64(getEnvInt("RECEIVER_LATENCY_SAMPLE_EVERY", 1)),
+		TrackPosts:         getEnvBool("RECEIVER_TRACK_POSTS", false),
 	}
 }
 
