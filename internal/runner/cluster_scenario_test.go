@@ -789,7 +789,8 @@ func TestTheCaseReportsTheRepeatsOfTheReceiverThatRepeatedMost(t *testing.T) {
 // TestSummarizeOrigins checks that the report names, for each pair of posts
 // that brought the two copies of some lines, the sender and the time of each
 // post, the most lines first (RECEIVER_TRACK_POSTS, VM-8884). A pair whose
-// first post the receiver does not know keeps the copy's post.
+// first post the receiver does not know keeps the copy's post. A sender that is
+// one of the nodes is named after the node.
 func TestSummarizeOrigins(t *testing.T) {
 	base := time.Date(2026, 11, 28, 18, 17, 0, 0, time.UTC)
 	ns := func(d time.Duration) int64 { return base.Add(d).UnixNano() }
@@ -806,16 +807,16 @@ func TestSummarizeOrigins(t *testing.T) {
 			{ID: 9, From: "172.18.0.3", Name: "bench-subject-vmetric-1", AtNs: ns(35 * time.Second), Lines: 3200, Again: 1203},
 		},
 	}
-	got := summarizeOrigins(d, 10)
+	got := summarizeOrigins(d, map[string]string{"172.18.0.3": "node 1"}, 10)
 	if len(got) != 3 {
 		t.Fatalf("got %d pairs, want 3: %+v", len(got), got)
 	}
-	if o := got[0]; o.Lines != 1200 || o.First == nil || o.First.Sender != "bench-subject-vmetric-2" || o.Again.Sender != "bench-subject-vmetric-1" ||
+	if o := got[0]; o.Lines != 1200 || o.First == nil || o.First.Sender != "bench-subject-vmetric-2" || o.Again.Sender != "node 1" ||
 		!o.Again.At.Equal(base.Add(35*time.Second)) || !o.First.FirstSent.Equal(base.Add(-10*time.Second)) {
 		t.Fatalf("first pair = %+v", o)
 	}
 	if want := "1200 repeat lines came first in post 4 from bench-subject-vmetric-2 at 18:17:00.000 (3000 lines sent 18:16:50.0 to 18:16:59.0), " +
-		"and again in post 9 from bench-subject-vmetric-1 at 18:17:35.000"; got[0].describe() != want {
+		"and again in post 9 from node 1 at 18:17:35.000"; got[0].describe() != want {
 		t.Errorf("describe() = %q, want %q", got[0].describe(), want)
 	}
 	if o := got[1]; o.First != nil || o.Again.ID != 9 {
@@ -824,7 +825,7 @@ func TestSummarizeOrigins(t *testing.T) {
 	if o := got[2]; o.First == nil || o.First.Sender != "172.18.0.5" {
 		t.Errorf("a post whose sender has no name = %+v, want its address", o)
 	}
-	if len(summarizeOrigins(d, 1)) != 1 {
+	if len(summarizeOrigins(d, nil, 1)) != 1 {
 		t.Errorf("the limit was not applied")
 	}
 }

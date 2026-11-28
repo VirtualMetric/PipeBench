@@ -2677,7 +2677,7 @@ func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64
 				fmt.Printf("    duplicates conn %d seq %d-%d: sent %s, the copy arrived %s after the first\n",
 					dr.Conn, dr.FromSeq, dr.ToSeq, dr.Sent.UTC().Format("15:04:05.000"), fmtMs(dr.CopyAfterMs))
 			}
-			res.RepeatOrigins = summarizeOrigins(d, 100)
+			res.RepeatOrigins = summarizeOrigins(d, nodeNames(sr.containers), 100)
 			for i, o := range res.RepeatOrigins {
 				if i == 12 {
 					fmt.Printf("    … %d pairs of posts in all, see repeat_origins in the report\n", len(res.RepeatOrigins))
@@ -3158,12 +3158,35 @@ type postReport struct {
 	LastSent  time.Time `json:"last_sent,omitzero"`
 }
 
+// nodeNames maps each address of the node containers to the node's name, "node
+// 1" for the first. A container that does not run has no address, and a node
+// that a step restarted may have had another one earlier in the run: a post
+// from such an address keeps the receiver's name for it.
+func nodeNames(containers []string) map[string]string {
+	names := map[string]string{}
+	for i, c := range containers {
+		out, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", c).Output()
+		if err != nil {
+			continue
+		}
+		for _, addr := range strings.Fields(string(out)) {
+			names[addr] = fmt.Sprintf("node %d", i+1)
+		}
+	}
+	return names
+}
+
 // summarizeOrigins turns the receiver's pairs of posts into the report's, the
-// most lines first, at most limit of them.
-func summarizeOrigins(d duplicatesView, limit int) []repeatOrigin {
+// most lines first, at most limit of them. names maps a sender's address to a
+// node's name (nodeNames). A sender that it does not name keeps the name the
+// receiver found, or its address.
+func summarizeOrigins(d duplicatesView, names map[string]string, limit int) []repeatOrigin {
 	posts := make(map[int64]postReport, len(d.Posts))
 	for _, p := range d.Posts {
-		sender := p.Name
+		sender := names[p.From]
+		if sender == "" {
+			sender = p.Name
+		}
 		if sender == "" {
 			sender = p.From
 		}
