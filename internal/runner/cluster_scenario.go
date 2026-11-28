@@ -2110,10 +2110,14 @@ type scenarioReport struct {
 	DuplicateRanges []duplicateRange `json:"duplicate_ranges,omitempty"`
 	// RepeatOrigins says which sender brought each copy of the lines that
 	// arrived twice, when the receiver tracks posts (RECEIVER_TRACK_POSTS).
-	RepeatOrigins []repeatOrigin `json:"repeat_origins,omitempty"`
-	Failures      []string       `json:"failures,omitempty"`
-	Notes         []string       `json:"notes,omitempty"`
-	HealthTrail   []string       `json:"health_trail,omitempty"`
+	// RepeatPairs counts every pair, of which RepeatOrigins keeps the largest,
+	// and UnpairedDuplicates the duplicate lines that came in no numbered post.
+	RepeatOrigins      []repeatOrigin `json:"repeat_origins,omitempty"`
+	RepeatPairs        int            `json:"repeat_pairs,omitempty"`
+	UnpairedDuplicates int64          `json:"unpaired_duplicates,omitempty"`
+	Failures           []string       `json:"failures,omitempty"`
+	Notes              []string       `json:"notes,omitempty"`
+	HealthTrail        []string       `json:"health_trail,omitempty"`
 	// Timeline is the receiver's count of arrivals per 100 ms, so that a
 	// delivery gap can be measured again after the run.
 	Timeline *receiverTimeline `json:"timeline,omitempty"`
@@ -2327,15 +2331,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	// The top-level counts are those of the receiver that missed the most
 	// lines; with one receiver, its own. A case with several receivers
 	// lists each of them too.
-	worst := recvResults[worstReceiver(recvResults)]
-	rep.SeqCheck = worst.SeqCheck
-	rep.Missing = worst.Missing
-	rep.Duplicates = worst.Duplicates
-	rep.Extra = worst.Extra
-	rep.Unique = worst.Unique
-	rep.Received = worst.Received
-	rep.DuplicateRanges = worst.DuplicateRanges
-	rep.RepeatOrigins = worst.RepeatOrigins
+	takeWorstReceiver(&rep, recvResults)
 	for _, res := range recvResults {
 		rep.CutLines += res.CutLines
 	}
@@ -2620,8 +2616,30 @@ type receiverResult struct {
 	// DuplicateRanges groups the lines that arrived at this receiver twice.
 	DuplicateRanges []duplicateRange `json:"duplicate_ranges,omitempty"`
 	// RepeatOrigins groups them by the posts that brought their copies, when
-	// the receiver tracks posts (RECEIVER_TRACK_POSTS).
-	RepeatOrigins []repeatOrigin `json:"repeat_origins,omitempty"`
+	// the receiver tracks posts (RECEIVER_TRACK_POSTS): the largest 100 of
+	// RepeatPairs pairs. UnpairedDuplicates counts the duplicate lines that
+	// came in no numbered post, and so in no pair: over TCP, or in one of the
+	// PostsUntracked posts after the receiver's limit.
+	RepeatOrigins      []repeatOrigin `json:"repeat_origins,omitempty"`
+	RepeatPairs        int            `json:"repeat_pairs,omitempty"`
+	UnpairedDuplicates int64          `json:"unpaired_duplicates,omitempty"`
+	PostsUntracked     int64          `json:"posts_untracked,omitempty"`
+}
+
+// takeWorstReceiver puts the counts of the receiver that missed the most lines
+// in the report, and with one receiver, its own (worstReceiver).
+func takeWorstReceiver(rep *scenarioReport, recvResults []receiverResult) {
+	worst := recvResults[worstReceiver(recvResults)]
+	rep.SeqCheck = worst.SeqCheck
+	rep.Missing = worst.Missing
+	rep.Duplicates = worst.Duplicates
+	rep.Extra = worst.Extra
+	rep.Unique = worst.Unique
+	rep.Received = worst.Received
+	rep.DuplicateRanges = worst.DuplicateRanges
+	rep.RepeatOrigins = worst.RepeatOrigins
+	rep.RepeatPairs = worst.RepeatPairs
+	rep.UnpairedDuplicates = worst.UnpairedDuplicates
 }
 
 // describe names the receiver in a sentence.
@@ -2677,13 +2695,23 @@ func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64
 				fmt.Printf("    duplicates conn %d seq %d-%d: sent %s, the copy arrived %s after the first\n",
 					dr.Conn, dr.FromSeq, dr.ToSeq, dr.Sent.UTC().Format("15:04:05.000"), fmtMs(dr.CopyAfterMs))
 			}
-			res.RepeatOrigins = summarizeOrigins(d, nodeNames(sr.containers), 100)
+			if len(d.Origins) > 0 {
+				res.RepeatOrigins = summarizeOrigins(d, nodeNames(sr.ctx, sr.containers), 100)
+			}
+			res.RepeatPairs, res.PostsUntracked = len(d.Origins), d.PostsUntracked
+			if d.TracksPosts {
+				res.UnpairedDuplicates = unpairedDuplicates(d)
+			}
 			for i, o := range res.RepeatOrigins {
 				if i == 12 {
-					fmt.Printf("    … %d pairs of posts in all, see repeat_origins in the report\n", len(res.RepeatOrigins))
+					fmt.Printf("    … %d pairs of posts in all, the largest %d in repeat_origins in the report\n", res.RepeatPairs, len(res.RepeatOrigins))
 					break
 				}
 				fmt.Printf("    %s\n", o.describe())
+			}
+			if res.UnpairedDuplicates > 0 {
+				fmt.Printf("    %d of the %d duplicate lines came in no numbered post, so no pair names them (%d posts came after the receiver's limit)\n",
+					res.UnpairedDuplicates, d.Count, d.PostsUntracked)
 			}
 		}
 	}
@@ -3109,6 +3137,20 @@ type duplicatesView struct {
 	Truncated bool        `json:"truncated"`
 	Origins   []dupOrigin `json:"origins"`
 	Posts     []dupPost   `json:"posts"`
+	// PostsUntracked counts the posts after the receiver's limit, which
+	// numbers none of them, and TracksPosts says that it numbers posts.
+	PostsUntracked int64 `json:"posts_untracked"`
+	TracksPosts    bool  `json:"tracks_posts"`
+}
+
+// unpairedDuplicates counts the duplicate lines that no pair of posts names:
+// those that came in no numbered post.
+func unpairedDuplicates(d duplicatesView) int64 {
+	paired := int64(0)
+	for _, o := range d.Origins {
+		paired += o.Lines
+	}
+	return max(d.Count-paired, 0)
 }
 
 // dupOrigin counts the lines that came again in one pair of posts: the post
@@ -3159,22 +3201,41 @@ type postReport struct {
 }
 
 // nodeNames maps each address of the node containers to the node's name, "node
-// 1" for the first. A container that does not run has no address, and a node
-// that a step restarted may have had another one earlier in the run: a post
-// from such an address keeps the receiver's name for it.
-func nodeNames(containers []string) map[string]string {
+// 1" for the first, and the address of a case's Toxiproxy to toxiproxyName.
+//
+// Two limits stay. A node that a step restarted, killed and started, or
+// connected again may have had another address earlier in the run: a post from
+// that address keeps the receiver's name for it, or, if Docker gave the address
+// to another node since, that node's name. And behind Toxiproxy, every post
+// comes from the proxy, so the nodes behind it cannot be told apart.
+func nodeNames(ctx context.Context, containers []string) map[string]string {
 	names := map[string]string{}
-	for i, c := range containers {
-		out, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", c).Output()
+	name := func(container, as string) {
+		inspect, cancel := context.WithTimeout(ctx, nodeNamesWait)
+		defer cancel()
+		out, err := exec.CommandContext(inspect, "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", container).Output()
 		if err != nil {
-			continue
+			return
 		}
 		for _, addr := range strings.Fields(string(out)) {
-			names[addr] = fmt.Sprintf("node %d", i+1)
+			names[addr] = as
 		}
 	}
+	for i, c := range containers {
+		name(c, fmt.Sprintf("node %d", i+1))
+	}
+	name(toxiproxyContainer, toxiproxyName)
 	return names
 }
+
+const (
+	// nodeNamesWait is how long nodeNames waits for each docker inspect.
+	nodeNamesWait = 10 * time.Second
+	// toxiproxyContainer is the container of a case's Toxiproxy, and
+	// toxiproxyName what a post from it is named.
+	toxiproxyContainer = "bench-toxiproxy"
+	toxiproxyName      = "Toxiproxy (the nodes behind it can't be told apart)"
+)
 
 // summarizeOrigins turns the receiver's pairs of posts into the report's, the
 // most lines first, at most limit of them. names maps a sender's address to a

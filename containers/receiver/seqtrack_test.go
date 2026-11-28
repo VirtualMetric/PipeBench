@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -412,8 +413,11 @@ func TestADuplicateSaysWhichPostsBroughtItsCopies(t *testing.T) {
 		}
 	}
 
+	savedPosts := trackPosts
+	t.Cleanup(func() { trackPosts = savedPosts })
 	seqTrack = newSeqTracker(1)
 	seqTrack.trackPostsToo()
+	trackPosts = true
 	h := newHTTPReceiveHandler(config{}, &counters{}, newValidator())
 	post(h, "192.0.2.2:4100", "/", line(0)+"\n"+line(1)+"\n"+line(2)+"\n")              // post 1, node 2
 	post(h, "192.0.2.1:4200", "/", line(3)+"\n")                                        // post 2, node 1
@@ -446,10 +450,51 @@ func TestADuplicateSaysWhichPostsBroughtItsCopies(t *testing.T) {
 	}
 
 	seqTrack = newSeqTracker(1)
+	trackPosts = false
 	h = newHTTPReceiveHandler(config{}, &counters{}, newValidator())
 	post(h, "192.0.2.2:4100", "/", line(0)+"\n")
 	post(h, "192.0.2.1:4200", "/", line(0)+"\n")
 	if d := seqTrack.duplicates(); d.Count != 1 || len(d.Origins) != 0 || len(d.Posts) != 0 {
 		t.Errorf("without RECEIVER_TRACK_POSTS, /duplicates says %+v", d)
+	}
+}
+
+// TestPostsPastTheLimitBringLinesWithNoPost checks that the receiver numbers at
+// most maxPosts posts. A later post brings its lines with no post: a copy in one
+// counts as a duplicate and names no pair, and /duplicates counts the post as
+// untracked, so a reader can tell that the pairs do not cover every duplicate.
+func TestPostsPastTheLimitBringLinesWithNoPost(t *testing.T) {
+	tr := newSeqTracker(1)
+	tr.trackPostsToo()
+	line := []byte("CONN=0 SEQ=0 TS=100 TRY=1")
+	tr.recordIn(line, 2, tr.openPost("192.0.2.1", 1))
+	for i := 1; i < maxPosts; i++ {
+		tr.openPost("192.0.2.1", 3)
+	}
+	late := tr.openPost("192.0.2.2", 4)
+	tr.recordIn(line, 5, late)
+	d := tr.duplicates()
+	if late != 0 || d.Count != 1 || len(d.Origins) != 0 || d.PostsUntracked != 1 || !d.TracksPosts {
+		t.Fatalf("a post past the limit is %d; count %d, origins %+v, untracked %d, tracks posts %v",
+			late, d.Count, d.Origins, d.PostsUntracked, d.TracksPosts)
+	}
+}
+
+// TestDuplicatesWithoutTheSettingSayWhatTheySaidBefore checks that, without
+// RECEIVER_TRACK_POSTS, /duplicates names no post and no pair, as before posts
+// were tracked.
+func TestDuplicatesWithoutTheSettingSayWhatTheySaidBefore(t *testing.T) {
+	tr := newSeqTracker(1)
+	for range 2 {
+		tr.recordIn([]byte("CONN=0 SEQ=0 TS=100 TRY=1"), 5, tr.openPost("192.0.2.1", 1))
+	}
+	b, err := json.Marshal(tr.duplicates())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"post", "first_post", "origins", "posts", "posts_untracked", "tracks_posts"} {
+		if strings.Contains(string(b), `"`+key+`"`) {
+			t.Errorf("/duplicates names %q without the setting: %s", key, b)
+		}
 	}
 }

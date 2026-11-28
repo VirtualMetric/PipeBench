@@ -42,7 +42,9 @@ package main
 // counts the pair of posts: the one that first brought the line, and the one
 // that brought it again (/duplicates, origins). So a case with several subject
 // nodes can tell which node sent each copy of a repeat, and when. It costs 4
-// bytes for each line, so it is off by default.
+// to 6 bytes for each line, and 10 while its array grows, so it is off by
+// default. A copy that comes in no numbered post, as after maxPosts posts or
+// over TCP, counts as a duplicate, and is in no pair.
 
 import (
 	"encoding/json"
@@ -91,9 +93,9 @@ type dupSample struct {
 
 // postInfo is one post that brought lines (RECEIVER_TRACK_POSTS): its
 // sender's address, and its name when the receiver could look it up, when the
-// post arrived, how many lines it brought and how many of them had come
-// before, and the span of the send times that the generator stamped on its
-// lines.
+// post arrived, how many tracked lines (lines with a SEQ) it brought and how
+// many of them had come before, and the span of the send times that the
+// generator stamped on its lines.
 type postInfo struct {
 	ID        int64  `json:"id"`
 	From      string `json:"from"`
@@ -560,10 +562,13 @@ type duplicatesView struct {
 	Truncated bool        `json:"truncated,omitempty"`
 	// Origins counts every line that came again by its pair of posts, the
 	// most lines first, and Posts lists the posts that they name, by ID
-	// (RECEIVER_TRACK_POSTS). PostsUntracked counts the posts after maxPosts.
+	// (RECEIVER_TRACK_POSTS). PostsUntracked counts the posts after maxPosts,
+	// and TracksPosts says that the receiver numbers posts at all, so that a
+	// reader can tell the duplicates that came in no numbered post.
 	Origins        []origin   `json:"origins,omitempty"`
 	Posts          []postInfo `json:"posts,omitempty"`
 	PostsUntracked int64      `json:"posts_untracked,omitempty"`
+	TracksPosts    bool       `json:"tracks_posts,omitempty"`
 }
 
 // duplicates lists the lines that arrived again, with the time each one
@@ -572,7 +577,7 @@ type duplicatesView struct {
 func (t *seqTracker) duplicates() duplicatesView {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := duplicatesView{Count: t.dups, Samples: append([]dupSample(nil), t.dupList...), PostsUntracked: t.postsFull}
+	out := duplicatesView{Count: t.dups, Samples: append([]dupSample(nil), t.dupList...), PostsUntracked: t.postsFull, TracksPosts: t.trackPosts}
 	out.Truncated = t.dups > int64(len(out.Samples))
 	named := map[int64]bool{}
 	for k, n := range t.origins {
