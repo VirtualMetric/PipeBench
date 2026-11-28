@@ -829,3 +829,33 @@ func TestSummarizeOrigins(t *testing.T) {
 		t.Errorf("the limit was not applied")
 	}
 }
+
+// TestTheReportCarriesTheWorstReceiversRepeatOrigins checks that the report
+// takes the pairs of posts, their count and the unpaired duplicates of the
+// receiver that missed the most lines, as it takes its other counts.
+func TestTheReportCarriesTheWorstReceiversRepeatOrigins(t *testing.T) {
+	origins := []repeatOrigin{{Kind: "repeat", Lines: 40, Again: postReport{ID: 7, Sender: "node 2"}}}
+	results := []receiverResult{
+		{ID: "a", Checked: true, Missing: 0, Duplicates: 5},
+		{ID: "b", Checked: true, Missing: 3, Duplicates: 50, RepeatOrigins: origins, RepeatPairs: 120, UnpairedDuplicates: 10},
+	}
+	var rep scenarioReport
+	takeWorstReceiver(&rep, results)
+	if rep.Missing != 3 || rep.Duplicates != 50 || len(rep.RepeatOrigins) != 1 || rep.RepeatOrigins[0].Lines != 40 ||
+		rep.RepeatPairs != 120 || rep.UnpairedDuplicates != 10 {
+		t.Fatalf("the report took %+v", rep)
+	}
+}
+
+// TestUnpairedDuplicatesAreThoseNoPairNames checks the count of the duplicate
+// lines that came in no numbered post.
+func TestUnpairedDuplicatesAreThoseNoPairNames(t *testing.T) {
+	d := duplicatesView{Count: 10, Origins: []dupOrigin{{Lines: 3}, {Lines: 4}}}
+	if got := unpairedDuplicates(d); got != 3 {
+		t.Errorf("unpaired %d, want 3", got)
+	}
+	d.Count = 5
+	if got := unpairedDuplicates(d); got != 0 {
+		t.Errorf("unpaired %d where the pairs name more lines than the count, want 0", got)
+	}
+}

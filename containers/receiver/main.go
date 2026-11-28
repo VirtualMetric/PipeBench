@@ -53,7 +53,8 @@ type config struct {
 
 	// TrackPosts has the sequence tracker keep who sent each HTTP post, so that
 	// /duplicates says which sender brought each copy of a line
-	// (RECEIVER_TRACK_POSTS, seqtrack.go). Default off: it costs 4 bytes a line.
+	// (RECEIVER_TRACK_POSTS, seqtrack.go). Default off: it costs 4 to 6 bytes a
+	// line.
 	TrackPosts bool
 }
 
@@ -62,6 +63,10 @@ var cutLines atomic.Int64
 
 // seqTrack is the sequence tracker when RECEIVER_TRACK_SEQ is on, else nil.
 var seqTrack *seqTracker
+
+// trackPosts is RECEIVER_TRACK_POSTS, set once at start, so that a post costs
+// nothing more without it (openPost).
+var trackPosts bool
 
 // connStats holds per-connection counters. We keep the running totals in a
 // per-connection struct (rather than a single shared counter) so multiple
@@ -572,6 +577,7 @@ func main() {
 		seqTrack = newSeqTracker(cfg.LatencySampleEvery)
 		if cfg.TrackPosts {
 			seqTrack.trackPostsToo()
+			trackPosts = true
 		}
 	}
 	if expr := os.Getenv("RECEIVER_TRACK_KEYS"); expr != "" {
@@ -858,7 +864,7 @@ func trackSeqIn(line []byte, post int64) {
 // openPost numbers the HTTP request r for the sequence tracker, when it keeps
 // who sent each post (RECEIVER_TRACK_POSTS), and answers its ID, or 0.
 func openPost(r *http.Request) int64 {
-	if seqTrack == nil {
+	if seqTrack == nil || !trackPosts {
 		return 0
 	}
 	return seqTrack.openPost(postSender(r.RemoteAddr), time.Now().UnixNano())
