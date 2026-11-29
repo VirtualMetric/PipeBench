@@ -236,6 +236,11 @@ type ScenarioExpect struct {
 	// because it got no answer, so it needs a generator that marks its tries
 	// (http_ack with GENERATOR_MARK_TRIES).
 	MaxRepeats *int64 `yaml:"max_repeats"`
+	// MinRepeats is the fewest lines that the subject must deliver more than
+	// once, at each receiver when there are several, counted as MaxRepeats
+	// counts them. A control case that shows the repeats a setting stops fails
+	// when nothing was repeated, because it then tested nothing.
+	MinRepeats *int64 `yaml:"min_repeats"`
 	// MaxSplitBrainMs is how long two nodes may both name themselves the
 	// cluster's leader in the same round of /health reads.
 	MaxSplitBrainMs *int64 `yaml:"max_split_brain_ms"`
@@ -299,6 +304,8 @@ type ScenarioReceiverExpect struct {
 	MaxLoss       *int64 `yaml:"max_loss"`
 	MaxDuplicates *int64 `yaml:"max_duplicates"`
 	MaxRepeats    *int64 `yaml:"max_repeats"`
+	// MinRepeats replaces the case's own min_repeats for this receiver.
+	MinRepeats *int64 `yaml:"min_repeats"`
 	// MinLoss is the fewest acknowledged lines that must be missing at this
 	// receiver. A case that tests a loss the subject makes on purpose fails
 	// when nothing was lost, because it then tested nothing.
@@ -358,6 +365,15 @@ func (ex ScenarioExpect) ReceiverRepeatLimit(id string) *int64 {
 		return own.MaxRepeats
 	}
 	return ex.MaxRepeats
+}
+
+// ReceiverRepeatFloor returns the min_repeats that receiver id is judged by: the
+// case's, or the receiver's own where expect.receivers sets one.
+func (ex ScenarioExpect) ReceiverRepeatFloor(id string) *int64 {
+	if own, ok := ex.Receivers[id]; ok && own.MinRepeats != nil {
+		return own.MinRepeats
+	}
+	return ex.MinRepeats
 }
 
 // ScenarioStep is one step. Do names the action; the other fields are its
@@ -1267,12 +1283,13 @@ func validateThroughputExpect(sc *ScenarioConfig) error {
 
 // validateReceiverExpect checks cluster.scenario.expect.receivers: each
 // entry names one of the case's several receivers, and its limits make sense.
-// validateMaxRepeats checks that a case that judges max_repeats can tell a
-// repeat from a resend: its generator must mark its tries.
+// validateMaxRepeats checks that a case that judges max_repeats or min_repeats
+// can tell a repeat from a resend: its generator must mark its tries. A case's
+// min_repeats may not be above its max_repeats, or no run could pass.
 func (tc *TestCase) validateMaxRepeats(ex ScenarioExpect) error {
-	set := ex.MaxRepeats != nil
+	set := ex.MaxRepeats != nil || ex.MinRepeats != nil
 	for _, own := range ex.Receivers {
-		set = set || own.MaxRepeats != nil
+		set = set || own.MaxRepeats != nil || own.MinRepeats != nil
 	}
 	if !set {
 		return nil
@@ -1280,8 +1297,14 @@ func (tc *TestCase) validateMaxRepeats(ex ScenarioExpect) error {
 	if ex.MaxRepeats != nil && *ex.MaxRepeats < 0 {
 		return fmt.Errorf("expect.max_repeats must be 0 or more, got %d", *ex.MaxRepeats)
 	}
+	if ex.MinRepeats != nil && *ex.MinRepeats < 0 {
+		return fmt.Errorf("expect.min_repeats must be 0 or more, got %d", *ex.MinRepeats)
+	}
+	if ex.MinRepeats != nil && ex.MaxRepeats != nil && *ex.MinRepeats > *ex.MaxRepeats {
+		return fmt.Errorf("expect.min_repeats %d is more than max_repeats %d, so no run could pass", *ex.MinRepeats, *ex.MaxRepeats)
+	}
 	if !AcknowledgingMode(tc.Generator.Mode) || !strings.EqualFold(tc.Generator.Env["GENERATOR_MARK_TRIES"], "true") {
-		return fmt.Errorf("max_repeats tells the subject's repeats from the client's resends by the tries that the generator marks, so it needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES: \"true\"")
+		return fmt.Errorf("max_repeats and min_repeats tell the subject's repeats from the client's resends by the tries that the generator marks, so a case that sets one needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES: \"true\"")
 	}
 	return nil
 }
@@ -1311,7 +1334,7 @@ func (tc *TestCase) validateReceiverExpect(ex ScenarioExpect) error {
 		if err := tc.validateScenarioReceiver(id); err != nil {
 			return fmt.Errorf("expect.receivers: %w", err)
 		}
-		for field, v := range map[string]*int64{"max_loss": own.MaxLoss, "max_duplicates": own.MaxDuplicates, "max_repeats": own.MaxRepeats, "min_loss": own.MinLoss} {
+		for field, v := range map[string]*int64{"max_loss": own.MaxLoss, "max_duplicates": own.MaxDuplicates, "max_repeats": own.MaxRepeats, "min_repeats": own.MinRepeats, "min_loss": own.MinLoss} {
 			if v != nil && *v < 0 {
 				return fmt.Errorf("expect.receivers.%s.%s must be 0 or more, got %d", id, field, *v)
 			}
@@ -1320,7 +1343,10 @@ func (tc *TestCase) validateReceiverExpect(ex ScenarioExpect) error {
 		if minLoss != nil && maxLoss != nil && *minLoss > *maxLoss {
 			return fmt.Errorf("expect.receivers.%s: min_loss %d is more than max_loss %d", id, *minLoss, *maxLoss)
 		}
-		if own.MaxLoss == nil && own.MaxDuplicates == nil && own.MaxRepeats == nil && own.MinLoss == nil && own.CountedLoss == nil {
+		if minRepeats, maxRepeats := ex.ReceiverRepeatFloor(id), ex.ReceiverRepeatLimit(id); minRepeats != nil && maxRepeats != nil && *minRepeats > *maxRepeats {
+			return fmt.Errorf("expect.receivers.%s: min_repeats %d is more than max_repeats %d", id, *minRepeats, *maxRepeats)
+		}
+		if own.MaxLoss == nil && own.MaxDuplicates == nil && own.MaxRepeats == nil && own.MinRepeats == nil && own.MinLoss == nil && own.CountedLoss == nil {
 			return fmt.Errorf("expect.receivers.%s sets no limit", id)
 		}
 		if c := own.CountedLoss; c != nil {

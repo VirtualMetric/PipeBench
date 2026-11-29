@@ -328,10 +328,39 @@ func TestReceiverVerdictJudgesRepeats(t *testing.T) {
 	}
 	// A duplicate that is neither a repeat nor a resend lost its mark, and fails the limit
 	unmarked := receiverResult{ID: "e", Checked: true, Duplicates: 5, Repeats: 0, Resends: 3, TriesMarked: true}
-	if got := repeatVerdict(unmarked, &five); len(got) != 1 || !strings.Contains(got[0], "2 of the lines that arrived at receiver e more than once carried no try mark") {
+	if got := repeatVerdict(unmarked, &five, nil); len(got) != 1 || !strings.Contains(got[0], "2 of the lines that arrived at receiver e more than once carried no try mark") {
 		t.Fatalf("unmarked duplicates: %q", got)
 	}
-	if got := repeatVerdict(receiverResult{ID: "d"}, &zero); len(got) != 1 || !strings.Contains(got[0], "never answered") {
+	if got := repeatVerdict(receiverResult{ID: "d"}, &zero, nil); len(got) != 1 || !strings.Contains(got[0], "never answered") {
 		t.Fatalf("an unchecked receiver: %q", got)
+	}
+}
+
+// TestRepeatVerdictJudgesTheFewestRepeats checks min_repeats: a control case
+// whose subject repeated fewer lines than it must fails, as it then tested
+// nothing, and so does one whose receiver can't tell a repeat from a resend. A
+// receiver's own min_repeats replaces the case's.
+func TestRepeatVerdictJudgesTheFewestRepeats(t *testing.T) {
+	floor := int64(5000)
+	flush := receiverResult{ID: "a", Checked: true, Duplicates: 10050, Repeats: 10040, Resends: 10, TriesMarked: true}
+	if got := repeatVerdict(flush, nil, &floor); len(got) != 0 {
+		t.Fatalf("10040 repeats pass min_repeats 5000: %q", got)
+	}
+	harmless := receiverResult{ID: "a", Checked: true, Duplicates: 10, Repeats: 0, Resends: 10, TriesMarked: true}
+	if got := repeatVerdict(harmless, nil, &floor); len(got) != 1 || !strings.Contains(got[0], "only 0 lines to receiver a more than once, fewer than min_repeats 5000") {
+		t.Fatalf("no repeats: %q", got)
+	}
+	unmarked := receiverResult{ID: "a", Checked: true, TriesMarked: false}
+	if got := repeatVerdict(unmarked, nil, &floor); len(got) != 1 || !strings.Contains(got[0], "so min_repeats was not checked") {
+		t.Fatalf("unmarked tries: %q", got)
+	}
+	zero := int64(0)
+	if got := repeatVerdict(flush, &zero, &floor); len(got) != 1 || !strings.Contains(got[0], "(max_repeats 0)") {
+		t.Fatalf("both limits: %q", got)
+	}
+	ex := config.ScenarioExpect{MinRepeats: &floor, Receivers: map[string]config.ScenarioReceiverExpect{"b": {MinRepeats: &zero}}}
+	rs := []receiverResult{flush, {ID: "b", Checked: true, Duplicates: 0, TriesMarked: true}}
+	if got := receiverVerdict(rs, ex); len(got) != 0 {
+		t.Fatalf("receiver b needs no repeats of its own: %q", got)
 	}
 }

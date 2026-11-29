@@ -682,3 +682,50 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 		})
 	}
 }
+
+// min_repeats needs marked tries as max_repeats does, may not be less than 0, and
+// may not be above max_repeats, as no run could then pass. A receiver's own
+// min_repeats is checked against the max_repeats it is judged by.
+func TestValidateMinRepeats(t *testing.T) {
+	withRepeats := func(minRepeats, maxRepeats *int64, mark string) *TestCase {
+		tc := validScenarioCase()
+		tc.Cluster.Scenario.Expect.MinRepeats = minRepeats
+		tc.Cluster.Scenario.Expect.MaxRepeats = maxRepeats
+		if mark != "" {
+			if tc.Generator.Env == nil {
+				tc.Generator.Env = map[string]string{}
+			}
+			tc.Generator.Env["GENERATOR_MARK_TRIES"] = mark
+		}
+		return tc
+	}
+	if err := withRepeats(int64p(5000), nil, "true").Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if err := withRepeats(int64p(5), int64p(5), "true").Validate(); err != nil {
+		t.Fatalf("a min_repeats equal to max_repeats: %v", err)
+	}
+	cases := map[string]struct {
+		tc   *TestCase
+		want string
+	}{
+		"min_repeats without marks":       {withRepeats(int64p(1), nil, ""), "needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES"},
+		"a min_repeats less than 0":       {withRepeats(int64p(-1), nil, "true"), "min_repeats must be 0 or more"},
+		"a min_repeats above max_repeats": {withRepeats(int64p(10), int64p(0), "true"), "min_repeats 10 is more than max_repeats 0"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := c.tc.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, c.want)
+			}
+		})
+	}
+
+	ex := ScenarioExpect{MinRepeats: int64p(10), Receivers: map[string]ScenarioReceiverExpect{"a": {MinRepeats: int64p(3)}}}
+	if got := ex.ReceiverRepeatFloor("a"); got == nil || *got != 3 {
+		t.Errorf("receiver a's floor is %v, want its own 3", got)
+	}
+	if got := ex.ReceiverRepeatFloor("b"); got == nil || *got != 10 {
+		t.Errorf("receiver b's floor is %v, want the case's 10", got)
+	}
+}
