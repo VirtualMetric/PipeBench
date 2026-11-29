@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -217,8 +218,8 @@ var storeServices = []string{"azurite", "minio"}
 
 // limitStoreServices gives the services named in names the CPU and memory
 // limits cpu and mem, in place of any limits the template gave them. An empty
-// value sets no limit of that kind. A service that the compose file does not
-// have is skipped.
+// value keeps the template's limit of that kind, where it gave one. A service
+// that the compose file does not have is skipped.
 func limitStoreServices(composeYAML []byte, names []string, cpu, mem string) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(composeYAML, &doc); err != nil {
@@ -238,19 +239,20 @@ func limitStoreServices(composeYAML []byte, names []string, cpu, mem string) ([]
 		}
 		// The template's limits sit under deploy, which holds nothing else
 		// for these services, and Compose refuses deploy limits beside cpus
+		oldCPU, oldMem := serviceLimits(svc)
 		for _, key := range []string{"deploy", "cpus", "mem_limit"} {
 			deleteMappingKey(svc, key)
 		}
-		if cpu != "" {
+		if c := cmp.Or(cpu, oldCPU); c != "" {
 			svc.Content = append(svc.Content,
 				&yaml.Node{Kind: yaml.ScalarNode, Value: "cpus"},
-				&yaml.Node{Kind: yaml.ScalarNode, Value: cpu, Style: yaml.DoubleQuotedStyle},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: c, Style: yaml.DoubleQuotedStyle},
 			)
 		}
-		if mem != "" {
+		if m := cmp.Or(mem, oldMem); m != "" {
 			svc.Content = append(svc.Content,
 				&yaml.Node{Kind: yaml.ScalarNode, Value: "mem_limit"},
-				&yaml.Node{Kind: yaml.ScalarNode, Value: mem, Style: yaml.DoubleQuotedStyle},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: m, Style: yaml.DoubleQuotedStyle},
 			)
 		}
 	}
@@ -264,6 +266,25 @@ func limitStoreServices(composeYAML []byte, names []string, cpu, mem string) ([]
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// serviceLimits answers the CPU and memory limits that a service of the
+// compose file has, top-level or under deploy, "" for a kind it has none of.
+func serviceLimits(svc *yaml.Node) (cpu, mem string) {
+	if v := mappingValue(svc, "cpus"); v != nil {
+		cpu = v.Value
+	}
+	if v := mappingValue(svc, "mem_limit"); v != nil {
+		mem = v.Value
+	}
+	limits := mappingValue(mappingValue(mappingValue(svc, "deploy"), "resources"), "limits")
+	if v := mappingValue(limits, "cpus"); v != nil && cpu == "" {
+		cpu = v.Value
+	}
+	if v := mappingValue(limits, "memory"); v != nil && mem == "" {
+		mem = v.Value
+	}
+	return cpu, mem
 }
 
 // deleteMappingKey removes key and its value from the mapping m.

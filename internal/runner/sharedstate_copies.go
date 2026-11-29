@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -163,7 +164,7 @@ func (run *ssRun) streamCopiesNow() map[string]streamCopies {
 		if member == "" {
 			continue
 		}
-		raw, err := exec.Command("docker", "exec", rep.Container, "wget", "-qO-", "-T", "2", "http://127.0.0.1:15551/health").Output()
+		raw, err := healthOf(run.r.ctx, rep.Container)
 		if err != nil {
 			continue
 		}
@@ -172,6 +173,50 @@ func (run *ssRun) streamCopiesNow() map[string]streamCopies {
 		}
 	}
 	return out
+}
+
+// dockerExecWait bounds a docker exec that reads a replica. wget's own -T 2
+// bounds the HTTP part, but a docker exec into a container that is being
+// removed or recreated can hang, and a wait checks its deadline only between
+// its rounds.
+const dockerExecWait = 10 * time.Second
+
+// healthOf reads a replica's /health from inside its container. A variable, so
+// that a test can answer for the replicas.
+var healthOf = func(ctx context.Context, container string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, dockerExecWait)
+	defer cancel()
+	return exec.CommandContext(ctx, "docker", "exec", container, "wget", "-qO-", "-T", "2", "http://127.0.0.1:15551/health").Output()
+}
+
+// copiesAnswer is what one running replica said of the streams' copies in a
+// round: its member name and its /health, or why it said nothing.
+type copiesAnswer struct {
+	replica string
+	member  string
+	health  []byte
+	// silent says why the replica gave no answer, "" when it answered
+	silent string
+}
+
+// copiesRoundNow reads the /health of every running replica once.
+func (run *ssRun) copiesRoundNow() []copiesAnswer {
+	var round []copiesAnswer
+	for _, rep := range run.replicas {
+		if !run.running[rep.N] {
+			continue
+		}
+		a := copiesAnswer{replica: rep.Service, member: run.memberOf(rep.N)}
+		if a.member == "" {
+			a.silent = "has not logged its member name yet"
+		} else if raw, err := healthOf(run.r.ctx, rep.Container); err != nil {
+			a.silent = "did not answer /health: " + err.Error()
+		} else {
+			a.health = raw
+		}
+		round = append(round, a)
+	}
+	return round
 }
 
 // waitStreamCopies waits until every stream that a running replica leads has
@@ -190,30 +235,63 @@ func (run *ssRun) waitStreamCopies(want int, deadline time.Time) []string {
 	}
 }
 
-// waitCopiesCurrent waits until every stream that a running replica leads has
-// every copy that its leader wants, and none of them offline or more than
-// copiesLagSlack operations behind, as the leader reports it on /health. It
-// returns how long it waited, and the streams that were short at the last
-// look, empty when none was. A director that reports no stream, as one whose
-// replicas keep no copies, has nothing to wait for.
+// waitCopiesCurrent waits until a round of every running replica's /health
+// finds every stream with all the copies that its leader wants, current
+// (copiesShort). It returns how long it waited, and what was short at the last
+// look, empty when nothing was.
 func (run *ssRun) waitCopiesCurrent(deadline time.Time) (time.Duration, []string) {
 	start := time.Now()
 	for {
-		short := copiesNotCurrent(run.streamCopiesNow())
+		short := copiesShort(run.steps.copiesRound())
 		if len(short) == 0 || time.Now().After(deadline) || sleepCtx(run.r.ctx, time.Second) != nil {
 			return time.Since(start), short
 		}
 	}
 }
 
-// copiesNotCurrent describes the streams of copies that lack a copy that their
-// leader wants, or have one offline or more than copiesLagSlack operations
-// behind, sorted.
-func copiesNotCurrent(copies map[string]streamCopies) []string {
+// copiesShort judges one round of the replicas' /health as copiesComplete
+// does, and describes what is short, sorted:
+//   - a running replica that did not answer, whose streams are unknown;
+//   - a stream that some replica reports and no answering replica leads, as one
+//     whose leader the action just ended;
+//   - a stream whose leader reports it short of a copy that it wants, or with a
+//     copy offline or more than copiesLagSlack operations behind. The director
+//     reports offline and behind copies together, so an offline copy within
+//     copiesLagSlack operations of its leader counts as current.
+//
+// Only a round in which every running replica answered and none reports a
+// stream, as a director whose replicas keep no copies, has nothing to wait for.
+func copiesShort(round []copiesAnswer) []string {
+	if len(round) == 0 {
+		return []string{"no replica runs"}
+	}
 	var out []string
-	for name, s := range copies {
-		if s.short(s.Desired) {
-			out = append(out, fmt.Sprintf("%s has %d current copies of %d", name, currentCopies(s), s.Desired))
+	reported := map[string]bool{}
+	led := map[string]bool{}
+	for _, a := range round {
+		if a.silent != "" {
+			out = append(out, a.replica+" "+a.silent)
+			continue
+		}
+		h := parseNodeHealth(0, a.health)
+		if !h.Reachable {
+			out = append(out, a.replica+" answered /health with something else than its health")
+			continue
+		}
+		for name, s := range h.Copies {
+			reported[name] = true
+			if s.Leader != a.member {
+				continue
+			}
+			led[name] = true
+			if s.short(s.Desired) {
+				out = append(out, fmt.Sprintf("%s has %d current copies of %d", name, currentCopies(s), s.Desired))
+			}
+		}
+	}
+	for name := range reported {
+		if !led[name] {
+			out = append(out, name+" has no leader that answers")
 		}
 	}
 	sort.Strings(out)

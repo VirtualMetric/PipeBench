@@ -617,7 +617,7 @@ func TestLimitStoreServicesReplacesTheHelpersLimits(t *testing.T) {
 	if err := yaml.Unmarshal(out, &doc); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range storeServices {
+	for _, name := range []string{"azurite", "minio"} {
 		svc := doc["services"][name]
 		if svc["cpus"] != "2" || svc["mem_limit"] != "2g" {
 			t.Errorf("%s has cpus %v and mem_limit %v, want 2 and 2g", name, svc["cpus"], svc["mem_limit"])

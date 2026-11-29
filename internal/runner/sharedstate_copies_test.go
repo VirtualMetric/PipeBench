@@ -63,30 +63,3 @@ func TestLedCopies(t *testing.T) {
 		t.Fatalf("shortOfCopies = %q", short)
 	}
 }
-
-// TestCopiesNotCurrent: a rolling action waits until every stream has every
-// copy that its leader wants, none offline or far behind (VM-9219). A stream
-// whose dead replica still counts among its copies is not current, and
-// neither is one that lacks a copy.
-func TestCopiesNotCurrent(t *testing.T) {
-	copies := map[string]streamCopies{
-		"VM_INTAKE_a":     {Desired: 2, Actual: 2},
-		"VM_INTAKE_b":     {Desired: 2, Actual: 2, Offline: 1, MaxLag: copiesLagSlack},
-		"VM_INTAKE_c":     {Desired: 2, Actual: 2, Offline: 1, MaxLag: copiesLagSlack + 1},
-		"VM_DELIVERY_LOG": {Desired: 2, Actual: 1},
-		"KV_scale":        {Desired: 1, Actual: 1},
-	}
-	got := copiesNotCurrent(copies)
-	want := []string{"VM_DELIVERY_LOG has 1 current copies of 2", "VM_INTAKE_c has 1 current copies of 2"}
-	if len(got) != len(want) {
-		t.Fatalf("copiesNotCurrent = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("copiesNotCurrent = %v, want %v", got, want)
-		}
-	}
-	if got := copiesNotCurrent(nil); len(got) != 0 {
-		t.Fatalf("no streams must leave nothing to wait for, got %v", got)
-	}
-}

@@ -1919,8 +1919,7 @@ func (run *ssRun) noteRejoin(service string, secs float64) {
 // set must have settled. When one has not, the action ends there: ending
 // another replica of a set that is already short would test something else.
 func (run *ssRun) rollingReplace(how string) {
-	run.refreshAll()
-	order := followersFirst(run.replicas, run.running, run.leaders(current()))
+	order := run.steps.order()
 	exits := map[string]float64{}
 	if how == "stop" {
 		run.measures["rolling_restart_exit_seconds"] = exits
@@ -1932,7 +1931,7 @@ func (run *ssRun) rollingReplace(how string) {
 	if run.ss.NextOnReadyPort > 0 && !run.settleAfterLast() {
 		return
 	}
-	run.checkHealthAll("after")
+	run.steps.healthAll("after")
 }
 
 // replaceUntilReady replaces replica n with a new container and waits only
@@ -1944,14 +1943,12 @@ func (run *ssRun) rollingReplace(how string) {
 func (run *ssRun) replaceUntilReady(n int, issued time.Time, ended string) bool {
 	rep := run.replica(n)
 	fmt.Printf("  replacing %s with a new container…\n", rep.Service)
-	started := time.Now()
-	if err := run.orch.RecreateServices(rep.Service); err != nil {
+	since, err := run.steps.recreate(n)
+	if err != nil {
 		run.fail("replacing %s: %v", rep.Service, err)
 		return false
 	}
-	run.markStarted(n)
-	since := containerStartedAt(rep.Container, started)
-	at, ok := waitProbeReady(run.r.ctx, rep.Container, run.ss.NextOnReadyPort, earliest(time.Now().Add(run.replicaWarmup()), run.deadline))
+	at, ok := run.steps.probeReady(n, earliest(time.Now().Add(run.replicaWarmup()), run.deadline))
 	if !ok {
 		run.fail("%s did not answer ready on port %d after it was replaced", rep.Service, run.ss.NextOnReadyPort)
 		return false
@@ -1963,7 +1960,7 @@ func (run *ssRun) replaceUntilReady(n int, issued time.Time, ended string) bool 
 		run.measures["ready_seconds_by_replica"] = times
 	}
 	times[rep.Service] = at.Sub(since).Seconds()
-	run.countConfirmedAtRejoin(n, at)
+	run.steps.atReady(n, at)
 	return true
 }
 
@@ -1980,13 +1977,12 @@ func (run *ssRun) settleAfterLast() bool {
 		if !run.running[rep.N] {
 			continue
 		}
-		since := containerStartedAt(rep.Container, run.started)
-		if _, ok := run.waitReady(rep.N, since, deadline); !ok {
-			run.fail("after the rolling action, %s did not rejoin within %ds: %s", rep.Service, run.ss.SettleOrDefault(), run.readiness(rep.N, since))
+		if ok, why := run.steps.rejoined(rep.N, deadline); !ok {
+			run.fail("after the rolling action, %s did not rejoin within %ds: %s", rep.Service, run.ss.SettleOrDefault(), why)
 			return false
 		}
 	}
-	if !run.checkSettled("after the last replacement", deadline) {
+	if !run.steps.settled("after the last replacement", deadline) {
 		return false
 	}
 	if _, short := run.waitCopiesCurrent(deadline); len(short) > 0 {
@@ -1997,21 +1993,6 @@ func (run *ssRun) settleAfterLast() bool {
 	run.measures["settled_after_last_seconds"] = secs
 	fmt.Printf("    every replica rejoined, the set settled and every stream's copies were current %.1fs after the last replacement was ready\n", secs)
 	return true
-}
-
-// waitProbeReady asks container for /ready on port, inside the container, until
-// it answers 200 or deadline passes, and returns when it first did.
-func waitProbeReady(ctx context.Context, container string, port int, deadline time.Time) (time.Time, bool) {
-	url := fmt.Sprintf("http://127.0.0.1:%d/ready", port)
-	for {
-		// wget exits 0 only on a 2xx
-		if exec.Command("docker", "exec", container, "wget", "-qO-", "-T", "2", url).Run() == nil {
-			return time.Now(), true
-		}
-		if time.Now().After(deadline) || sleepCtx(ctx, 250*time.Millisecond) != nil {
-			return time.Time{}, false
-		}
-	}
 }
 
 // followersFirst returns the running replicas in the order a rolling action
@@ -2048,34 +2029,17 @@ func (run *ssRun) replaceOneInTurn(n int, how string, exits map[string]float64) 
 		action, verb, ended = "rolling kill", "killing", "was killed"
 	}
 	fmt.Printf("  %s %s…\n", verb, rep.Service)
-	// A read that fails here loses nothing: endReplica reads every line
-	// since the last one read.
-	_ = run.book.refresh(rep.Container)
 	issued := time.Now()
-	if how == "kill" {
-		if err := exec.Command("docker", "kill", "-s", "KILL", rep.Container).Run(); err != nil {
-			run.fail("docker kill %s: %v", rep.Service, err)
-			return false
-		}
-	} else {
-		if err := exec.Command("docker", "stop", "-t", "30", rep.Container).Run(); err != nil {
-			run.fail("docker stop %s: %v", rep.Service, err)
-			return false
-		}
-		exits[rep.Service] = time.Since(issued).Seconds()
-		fmt.Printf("    %s exited %.1fs after the stop began\n", rep.Service, exits[rep.Service])
-	}
-	// The new container takes the old one's log with it.
-	if !run.endReplica(n, containerFinishedAt(rep.Container, time.Now()), action, how == "stop") {
+	if !run.steps.end(n, how, action, exits) {
 		return false
 	}
 	if run.ss.NextOnReadyPort > 0 {
 		return run.replaceUntilReady(n, issued, ended)
 	}
-	if !run.replaceAll([]int{n}) {
+	if !run.steps.replace(n) {
 		return false
 	}
-	settled := run.checkSettled("after "+verb+" "+rep.Service, earliest(time.Now().Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline))
+	settled := run.steps.settled("after "+verb+" "+rep.Service, earliest(time.Now().Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline))
 	if settled {
 		secs := time.Since(issued).Seconds()
 		fmt.Printf("    the replica set settled %.1fs after %s %s\n", secs, rep.Service, ended)
