@@ -2300,6 +2300,88 @@ func drainStable(stableRounds int, sinceAction, quietAfter time.Duration) bool {
 	return stableRounds >= 6 && sinceAction >= quietAfter
 }
 
+// fire runs the flow's action, and answers when it ended, by now: the drain
+// waits quietAfter from then (midDeliveryDrain.actedAt).
+func (f midDeliveryFlow) fire(orch orchestrator.Orchestrator, now func() time.Time) (time.Time, error) {
+	if err := f.action(orch); err != nil {
+		return time.Time{}, err
+	}
+
+	return now(), nil
+}
+
+// midDeliveryDrain is how a mid-delivery flow drains its receiver after the
+// action (drainReceiver).
+type midDeliveryDrain struct {
+	// poll answers the receiver's count of lines, and sleep waits between
+	// rounds and ends with the run
+	poll  func() (int64, error)
+	sleep func(time.Duration) error
+	now   func() time.Time
+	// actedAt is when the action ended (midDeliveryFlow.fire), and quietAfter
+	// the flow's own (midDeliveryFlow.quietAfter)
+	actedAt    time.Time
+	quietAfter time.Duration
+	// timeout is the longest the drain runs, and expected the lines the
+	// generator sent, which the drain shows beside the count
+	timeout  time.Duration
+	expected int64
+}
+
+// drainTimeout is the longest that a mid-delivery drain runs.
+const drainTimeout = 3 * time.Minute
+
+// drainOf is the flow's drain of its receiver after the action that ended at
+// actedAt.
+func (f midDeliveryFlow) drainOf(actedAt time.Time, expected int64, poll func() (int64, error), sleep func(time.Duration) error, now func() time.Time) midDeliveryDrain {
+	return midDeliveryDrain{
+		poll: poll, sleep: sleep, now: now,
+		actedAt: actedAt, quietAfter: f.quietAfter,
+		timeout: drainTimeout, expected: expected,
+	}
+}
+
+// drainReceiver polls the receiver every 5 s until its count stabilizes, or the
+// drain's timeout passes, and answers the last count. A subject that delivers
+// nothing for a while after the action, as a killed Kafka consumer does until
+// its session runs out (quietAfter), is not stable before then: six unchanged
+// rounds of 5 s each, 30 s, ended this drain before a restarted consumer got
+// its partition back, and counted the records it still had to deliver as lost.
+// A drain that waits quietAfter needs the time of the action: without it, the
+// wait would be over at once.
+func drainReceiver(d midDeliveryDrain) (int64, error) {
+	if d.quietAfter > 0 && d.actedAt.IsZero() {
+		return 0, errors.New("the drain waits for a while after the action, but has no time of the action")
+	}
+
+	fmt.Printf("  draining (up to %s)…\n", d.timeout)
+	var lastCount int64
+	stableRounds := 0
+	deadline := d.now().Add(d.timeout)
+	for d.now().Before(deadline) {
+		if err := d.sleep(5 * time.Second); err != nil {
+			return lastCount, fmt.Errorf("interrupted: %w", err)
+		}
+		count, err := d.poll()
+		if err != nil {
+			continue
+		}
+		fmt.Printf("    received: %s / %s\n", formatCount(count), formatCount(d.expected))
+		if count == lastCount && count > 0 {
+			stableRounds++
+			if drainStable(stableRounds, d.now().Sub(d.actedAt), d.quietAfter) {
+				fmt.Println("    receiver stable — drained")
+				break
+			}
+		} else {
+			stableRounds = 0
+		}
+		lastCount = count
+	}
+
+	return lastCount, nil
+}
+
 // runMidDeliveryAction is the shared driver behind the receiver-up mid-delivery
 // flows (kafka in-flight crash, kafka cert rotation, and object-storage
 // in-flight crash): all bring everything up with the receiver live, wait until
@@ -2455,10 +2537,10 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 					fmt.Printf("    received so far: %s of %s\n", formatCount(rm.LinesReceived), formatCount(n))
 				}
 				fmt.Printf("  trigger seen — %s…\n", f.actionLog)
-				if err := f.action(orch); err != nil {
+				var err error
+				if actedAt, err = f.fire(orch, time.Now); err != nil {
 					return results.RunResult{}, err
 				}
-				actedAt = time.Now()
 				fired = true
 
 				break
@@ -2478,10 +2560,10 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 				fmt.Printf("    received: %s\n", formatCount(rm.LinesReceived))
 				if rm.LinesReceived >= mid {
 					fmt.Printf("  mid-delivery reached — %s…\n", f.actionLog)
-					if err := f.action(orch); err != nil {
+					var err error
+					if actedAt, err = f.fire(orch, time.Now); err != nil {
 						return results.RunResult{}, err
 					}
-					actedAt = time.Now()
 					fired = true
 
 					break
@@ -2527,36 +2609,14 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 		expectedSent = n
 	}
 
-	// Drain until the receiver count stabilizes. A subject that delivers
-	// nothing for a while after the action, as a killed Kafka consumer does
-	// until its session runs out (quietAfter), is not stable before then: six
-	// unchanged rounds of 5 s each, 30 s, ended this drain before a restarted
-	// consumer got its partition back, and counted the records it still had to
-	// deliver as lost.
-	drainTimeout := 3 * time.Minute
-	fmt.Printf("  draining (up to %s)…\n", drainTimeout)
-	var lastCount int64
-	stableRounds := 0
-	drainDeadline := time.Now().Add(drainTimeout)
-	for time.Now().Before(drainDeadline) {
-		if err := sleepCtx(r.ctx, 5*time.Second); err != nil {
-			return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
-		}
-		rm, qerr := r.queryReceiverMetrics(metricsPort, 10*time.Second)
-		if qerr != nil {
-			continue
-		}
-		fmt.Printf("    received: %s / %s\n", formatCount(rm.LinesReceived), formatCount(expectedSent))
-		if rm.LinesReceived == lastCount && rm.LinesReceived > 0 {
-			stableRounds++
-			if drainStable(stableRounds, time.Since(actedAt), f.quietAfter) {
-				fmt.Println("    receiver stable — drained")
-				break
-			}
-		} else {
-			stableRounds = 0
-		}
-		lastCount = rm.LinesReceived
+	// Drain until the receiver count stabilizes (drainReceiver)
+	poll := func() (int64, error) {
+		rm, err := r.queryReceiverMetrics(metricsPort, 10*time.Second)
+		return rm.LinesReceived, err
+	}
+	sleep := func(d time.Duration) error { return sleepCtx(r.ctx, d) }
+	if _, err := drainReceiver(f.drainOf(actedAt, expectedSent, poll, sleep, time.Now)); err != nil {
+		return results.RunResult{}, err
 	}
 
 	recvMetrics, err := r.queryReceiverMetrics(metricsPort, 30*time.Second)
