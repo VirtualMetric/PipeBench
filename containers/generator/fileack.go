@@ -43,6 +43,10 @@ import (
 	"time"
 )
 
+// writeFileAck writes a batch's lines to a worker's file. A test puts a write
+// that fails part-way in its place.
+var writeFileAck = func(f *os.File, lines []byte) (int, error) { return f.Write(lines) }
+
 // fileAckFile is the file of one file_ack worker.
 type fileAckFile struct {
 	path string
@@ -159,7 +163,7 @@ func (w *fileAckFile) write(body []byte) (int, error) {
 	if len(lines) == 0 || lines[len(lines)-1] != '\n' {
 		lines = append(append(make([]byte, 0, len(body)+1), body...), '\n')
 	}
-	n, err := w.f.Write(lines)
+	n, err := writeFileAck(w.f, lines)
 	if err != nil {
 		// By its path: Windows does not truncate through a handle opened to
 		// append, as the tests run there

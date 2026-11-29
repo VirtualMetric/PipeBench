@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -150,4 +151,30 @@ func TestFileAckRefusesAnUnknownRotation(t *testing.T) {
 			t.Errorf("mode %q every %q: no error", c.mode, c.every)
 		}
 	}
+}
+
+// A write that fails part-way leaves a part of a line in the file. The worker
+// cuts the file back to where the batch started before it writes the batch again,
+// under the next try, so the file holds every acknowledged line once and no part
+// of a line.
+func TestFileAckCutsAFailedWriteBack(t *testing.T) {
+	dir := t.TempDir()
+	calls := 0
+	previous := writeFileAck
+	writeFileAck = func(f *os.File, lines []byte) (int, error) {
+		calls++
+		if calls%3 == 0 {
+			n, _ := f.Write(lines[:len(lines)/2])
+			return n, errors.New("the disk is full")
+		}
+		return f.Write(lines)
+	}
+	t.Cleanup(func() { writeFileAck = previous })
+	t.Setenv("GENERATOR_RETRY_BACKOFF", "5ms")
+
+	acked, res := runFileAck(t, dir, 400, 1, 64, 300*time.Millisecond)
+	if res.Failures == 0 {
+		t.Fatal("no write failed, so the test shows nothing")
+	}
+	checkFilesHoldAcked(t, dir, acked, res)
 }
