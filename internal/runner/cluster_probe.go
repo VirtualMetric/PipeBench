@@ -122,6 +122,16 @@ func (s streamCopies) shortOfWanted() bool {
 	return s.short(s.Desired) || (s.Desired <= 2 && s.Offline > 0)
 }
 
+// currentOfWanted is how many of the stream's copies are current by shortOfWanted's rule: as
+// currentCopies, but a stream of 2 copies counts no copy that its leader reports as offline or
+// behind, however little it lags.
+func (s streamCopies) currentOfWanted() int {
+	if s.Desired <= 2 && s.Offline > 0 {
+		return max(0, s.Actual-s.Offline)
+	}
+	return currentCopies(s)
+}
+
 // maxStreamCopies is the most copies of a stream the director's bus keeps.
 const maxStreamCopies = 5
 

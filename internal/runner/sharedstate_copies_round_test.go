@@ -27,16 +27,21 @@ func TestCopiesShort(t *testing.T) {
 			round: []copiesAnswer{
 				{replica: "subject-1", member: "a", health: healthOfStreams("a",
 					`{"name":"VM_INTAKE_a","leader":"a","desired_replicas":2,"actual_replicas":2}`,
-					// the director reports offline and behind copies together, so a
-					// copy within copiesLagSlack operations counts as current
-					`{"name":"VM_INTAKE_b","leader":"a","desired_replicas":2,"actual_replicas":2,"offline_peers":["b"],"max_lag":10}`,
-					`{"name":"VM_INTAKE_c","leader":"a","desired_replicas":2,"actual_replicas":2,"offline_peers":["c"],"max_lag":11}`)},
+					// the director reports offline and behind copies together, so in a
+					// stream of 3 copies, a copy within copiesLagSlack operations counts
+					// as current
+					`{"name":"VM_INTAKE_b","leader":"a","desired_replicas":3,"actual_replicas":3,"offline_peers":["b"],"max_lag":10}`,
+					`{"name":"VM_INTAKE_c","leader":"a","desired_replicas":2,"actual_replicas":2,"offline_peers":["c"],"max_lag":11}`,
+					// in a stream of 2 it does not: a copy that holds every entry and
+					// is out of the in-sync set is reported offline with no lag, and
+					// can't take the stream over
+					`{"name":"VM_INTAKE_d","leader":"a","desired_replicas":2,"actual_replicas":2,"offline_peers":["d"],"max_lag":0}`)},
 				{replica: "subject-2", member: "b", health: healthOfStreams("b",
 					`{"name":"VM_DELIVERY_LOG","leader":"b","desired_replicas":2,"actual_replicas":1}`,
 					`{"name":"KV_scale","leader":"b","desired_replicas":1,"actual_replicas":1}`,
 					`{"name":"VM_INTAKE_a","leader":"a","desired_replicas":2,"actual_replicas":2,"offline_peers":["b"],"max_lag":900}`)},
 			},
-			want: []string{"VM_DELIVERY_LOG has 1 current copies of 2", "VM_INTAKE_c has 1 current copies of 2"},
+			want: []string{"VM_DELIVERY_LOG has 1 current copies of 2", "VM_INTAKE_c has 1 current copies of 2", "VM_INTAKE_d has 1 current copies of 2"},
 		},
 		{
 			// the review of PipeBench #98: S's leader was c, which the action ended,
