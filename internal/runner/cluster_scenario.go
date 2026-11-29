@@ -2530,9 +2530,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 		if ex.MaxDuplicates != nil && rep.Duplicates > *ex.MaxDuplicates {
 			v.reasons = append(v.reasons, fmt.Sprintf("%d lines arrived more than once (max_duplicates %d)", rep.Duplicates, *ex.MaxDuplicates))
 		}
-		if len(recvResults) == 1 {
-			v.reasons = append(v.reasons, repeatVerdict(recvResults[0], ex.MaxRepeats)...)
-		}
+		v.reasons = append(v.reasons, oneReceiverRepeatVerdict(recvResults, ex)...)
 	}
 	if ex.MaxSplitBrainMs != nil && rep.Leadership.SplitBrainMs > *ex.MaxSplitBrainMs {
 		v.reasons = append(v.reasons, fmt.Sprintf("two nodes named themselves the leader for %s (max_split_brain_ms %d)",
@@ -2766,7 +2764,7 @@ func receiverVerdict(rs []receiverResult, ex config.ScenarioExpect) []string {
 		if maxDuplicates != nil && r.Duplicates > *maxDuplicates {
 			reasons = append(reasons, fmt.Sprintf("%d lines arrived at receiver %s more than once (max_duplicates %d)", r.Duplicates, r.ID, *maxDuplicates))
 		}
-		reasons = append(reasons, repeatVerdict(r, ex.ReceiverRepeatLimit(r.ID))...)
+		reasons = append(reasons, repeatVerdict(r, ex.ReceiverRepeatLimit(r.ID), ex.ReceiverRepeatFloor(r.ID))...)
 	}
 	return reasons
 }
@@ -2793,27 +2791,45 @@ func mostRepeats(rep scenarioReport) (repeats, resends int64, marked bool) {
 	return repeats, resends, marked
 }
 
-// repeatVerdict judges max_repeats at one receiver. Without marked tries the
-// receiver can not tell a repeat from a resend, so the limit fails rather than
-// pass on a count of 0 that nobody took. So does a duplicate whose copy lost its
-// mark on the way, which is neither kind and would escape the limit.
-func repeatVerdict(r receiverResult, maxRepeats *int64) []string {
-	if maxRepeats == nil {
+// oneReceiverRepeatVerdict judges max_repeats and min_repeats in a case with one
+// receiver, whose limits are the case's own. A control case with one receiver
+// is judged here, so its min_repeats is too.
+func oneReceiverRepeatVerdict(recvResults []receiverResult, ex config.ScenarioExpect) []string {
+	if len(recvResults) != 1 {
+		return nil
+	}
+	return repeatVerdict(recvResults[0], ex.MaxRepeats, ex.MinRepeats)
+}
+
+// repeatVerdict judges max_repeats and min_repeats at one receiver. Without
+// marked tries the receiver can not tell a repeat from a resend, so a limit fails
+// rather than pass on a count of 0 that nobody took. So does a duplicate whose
+// copy lost its mark on the way, which is neither kind and would escape the
+// limit. min_repeats fails a control case whose subject repeated fewer lines than
+// it must: the repeats that the case shows did not happen, so it tested nothing.
+func repeatVerdict(r receiverResult, maxRepeats, minRepeats *int64) []string {
+	if maxRepeats == nil && minRepeats == nil {
 		return nil
 	}
 	name := "the receiver"
 	if r.ID != "" {
 		name = "receiver " + r.ID
 	}
+	limit := "max_repeats"
+	if maxRepeats == nil {
+		limit = "min_repeats"
+	}
 	switch {
 	case !r.Checked:
-		return []string{fmt.Sprintf("%s never answered the sequence check, so max_repeats was not checked", name)}
+		return []string{fmt.Sprintf("%s never answered the sequence check, so %s was not checked", name, limit)}
 	case !r.TriesMarked:
-		return []string{fmt.Sprintf("no line at %s carried a try mark, so max_repeats was not checked: the generator needs GENERATOR_MARK_TRIES", name)}
+		return []string{fmt.Sprintf("no line at %s carried a try mark, so %s was not checked: the generator needs GENERATOR_MARK_TRIES", name, limit)}
 	case r.Duplicates > r.Repeats+r.Resends:
-		return []string{fmt.Sprintf("%d of the lines that arrived at %s more than once carried no try mark, so max_repeats can not tell whether the subject repeated them", r.Duplicates-r.Repeats-r.Resends, name)}
-	case r.Repeats > *maxRepeats:
+		return []string{fmt.Sprintf("%d of the lines that arrived at %s more than once carried no try mark, so %s can not tell whether the subject repeated them", r.Duplicates-r.Repeats-r.Resends, name, limit)}
+	case maxRepeats != nil && r.Repeats > *maxRepeats:
 		return []string{fmt.Sprintf("the subject delivered %d lines to %s more than once (max_repeats %d)", r.Repeats, name, *maxRepeats)}
+	case minRepeats != nil && r.Repeats < *minRepeats:
+		return []string{fmt.Sprintf("the subject delivered only %d lines to %s more than once, fewer than min_repeats %d: the repeats that the case shows did not happen", r.Repeats, name, *minRepeats)}
 	}
 	return nil
 }

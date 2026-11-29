@@ -693,3 +693,101 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 		})
 	}
 }
+
+// min_repeats needs marked tries as max_repeats does, may not be less than 0, and
+// may not be above max_repeats, as no run could then pass. A receiver's own
+// min_repeats is checked against the max_repeats it is judged by.
+func TestValidateMinRepeats(t *testing.T) {
+	withRepeats := func(minRepeats, maxRepeats *int64, mark string) *TestCase {
+		tc := validScenarioCase()
+		tc.Cluster.Scenario.Expect.MinRepeats = minRepeats
+		tc.Cluster.Scenario.Expect.MaxRepeats = maxRepeats
+		if mark != "" {
+			if tc.Generator.Env == nil {
+				tc.Generator.Env = map[string]string{}
+			}
+			tc.Generator.Env["GENERATOR_MARK_TRIES"] = mark
+		}
+		return tc
+	}
+	if err := withRepeats(int64p(5000), nil, "true").Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if err := withRepeats(int64p(5), int64p(5), "true").Validate(); err != nil {
+		t.Fatalf("a min_repeats equal to max_repeats: %v", err)
+	}
+	cases := map[string]struct {
+		tc   *TestCase
+		want string
+	}{
+		"min_repeats without marks":       {withRepeats(int64p(1), nil, ""), "needs the http_ack, kafka_ack or kinesis_ack generator with GENERATOR_MARK_TRIES"},
+		"a min_repeats less than 0":       {withRepeats(int64p(-1), nil, "true"), "min_repeats must be 0 or more"},
+		"a min_repeats above max_repeats": {withRepeats(int64p(10), int64p(0), "true"), "min_repeats 10 is more than max_repeats 0"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := c.tc.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, c.want)
+			}
+		})
+	}
+
+	// A receiver's own min_repeats
+	receiver := func(own ScenarioReceiverExpect, caseMax *int64, mark string) *TestCase {
+		tc := twoReceiverScenarioCase()
+		tc.Cluster.Scenario.Expect.MaxRepeats = caseMax
+		tc.Cluster.Scenario.Expect.Receivers = map[string]ScenarioReceiverExpect{"a": own}
+		if mark != "" {
+			if tc.Generator.Env == nil {
+				tc.Generator.Env = map[string]string{}
+			}
+			tc.Generator.Env["GENERATOR_MARK_TRIES"] = mark
+		}
+		return tc
+	}
+	if err := receiver(ScenarioReceiverExpect{MinRepeats: int64p(5)}, nil, "true").Validate(); err != nil {
+		t.Fatalf("a receiver that sets only min_repeats: %v", err)
+	}
+	receivers := map[string]struct {
+		tc   *TestCase
+		want string
+	}{
+		"a receiver's min_repeats without marks":       {receiver(ScenarioReceiverExpect{MinRepeats: int64p(1)}, nil, ""), "needs the http_ack, kafka_ack or kinesis_ack generator with GENERATOR_MARK_TRIES"},
+		"a receiver's min_repeats less than 0":         {receiver(ScenarioReceiverExpect{MinRepeats: int64p(-1)}, nil, "true"), "expect.receivers.a.min_repeats must be 0 or more"},
+		"a receiver's min_repeats above max_repeats":   {receiver(ScenarioReceiverExpect{MinRepeats: int64p(10)}, int64p(0), "true"), "expect.receivers.a: min_repeats 10 is more than max_repeats 0"},
+		"a receiver's min_repeats above its own limit": {receiver(ScenarioReceiverExpect{MinRepeats: int64p(10), MaxRepeats: int64p(2)}, nil, "true"), "expect.receivers.a: min_repeats 10 is more than max_repeats 2"},
+	}
+	for name, c := range receivers {
+		t.Run(name, func(t *testing.T) {
+			if err := c.tc.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, c.want)
+			}
+		})
+	}
+
+	// With kafka_ack, a step that kills the brokers the generator produces to
+	// makes copies under one try, which could meet the floor
+	kafka := withRepeats(int64p(1), nil, "true")
+	kafka.Generator.Mode = "kafka_ack"
+	if err := kafka.Validate(); err == nil || !strings.Contains(err.Error(), "franz-go") || !strings.Contains(err.Error(), `step "kill"`) {
+		t.Fatalf("kafka_ack to the subject's nodes with a kill step: %v", err)
+	}
+	broker := withRepeats(int64p(1), nil, "true")
+	broker.Generator.Mode, broker.Generator.Target = "kafka_ack", "redpanda:9092"
+	if err := broker.Validate(); err != nil {
+		t.Fatalf("kafka_ack to a broker that no step kills: %v", err)
+	}
+	ceiling := withRepeats(nil, int64p(0), "true")
+	ceiling.Generator.Mode = "kafka_ack"
+	if err := ceiling.Validate(); err != nil {
+		t.Fatalf("max_repeats alone with kafka_ack is judged as before: %v", err)
+	}
+
+	ex := ScenarioExpect{MinRepeats: int64p(10), Receivers: map[string]ScenarioReceiverExpect{"a": {MinRepeats: int64p(3)}}}
+	if got := ex.ReceiverRepeatFloor("a"); got == nil || *got != 3 {
+		t.Errorf("receiver a's floor is %v, want its own 3", got)
+	}
+	if got := ex.ReceiverRepeatFloor("b"); got == nil || *got != 10 {
+		t.Errorf("receiver b's floor is %v, want the case's 10", got)
+	}
+}
