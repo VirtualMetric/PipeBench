@@ -325,6 +325,9 @@ func buildAckLine(buf *bytes.Buffer, conn int, seq, tsNs int64, size int, pad st
 
 func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 	ac := loadAckConfig(cfg)
+	if cfg.Mode == "kafka_ack" {
+		ac.targets = kafkaAckTargets(cfg)
+	}
 	if len(ac.targets) == 0 {
 		return 0, 0, errors.New("http_ack: GENERATOR_TARGET names no target")
 	}
@@ -376,6 +379,13 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 	slots := make([]*ackSlot, workers)
 	for w := range slots {
 		slots[w] = newAckSlot(cfg.ConnOffset+w, ac)
+	}
+	if cfg.Mode == "kafka_ack" {
+		closeClients, err := produceToKafka(cfg, ac, slots)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer closeClients()
 	}
 	defer func() {
 		for _, slot := range slots {
@@ -453,10 +463,13 @@ type ackSlot struct {
 	last   int
 	client *http.Client
 	buf    bytes.Buffer
+	// post sends one batch to a target, and answers its status: an HTTP post, or
+	// for kafka_ack a produce to the topic (kafkaack.go)
+	post func(target, contentType string, body []byte) (int, error)
 }
 
 func newAckSlot(conn int, ac ackConfig) *ackSlot {
-	return &ackSlot{
+	sl := &ackSlot{
 		conn: conn,
 		last: -1,
 		client: &http.Client{
@@ -469,6 +482,11 @@ func newAckSlot(conn int, ac ackConfig) *ackSlot {
 			},
 		},
 	}
+	sl.post = func(target, contentType string, body []byte) (int, error) {
+		return postBatch(sl.client, target, contentType, body)
+	}
+
+	return sl
 }
 
 // send posts the slot's next batch, whose lines carry TS=ts, and tries it again, to the next
@@ -517,7 +535,7 @@ func (sl *ackSlot) send(cfg config, ac ackConfig, stats *ackStats, picker *targe
 
 		stats.requests.Add(1)
 		postStart := time.Now()
-		code, err := postBatch(sl.client, target, ac.contentType, body)
+		code, err := sl.post(target, ac.contentType, body)
 		switch {
 		case err == nil && code >= 200 && code < 300:
 			ackedAt := time.Now()

@@ -844,8 +844,8 @@ func (tc *TestCase) validateClusterScenario() error {
 		}
 	case sc.Expect.MinReceived != 0:
 		return fmt.Errorf("case %q: expect.min_received is for a case without a generator", tc.Name)
-	case tc.Generator.Mode != "http_ack":
-		return fmt.Errorf("case %q: a scenario case counts acknowledged lines, so its generator must use mode http_ack (got %q)", tc.Name, tc.Generator.Mode)
+	case !AcknowledgingMode(tc.Generator.Mode):
+		return fmt.Errorf("case %q: a scenario case counts acknowledged lines, so its generator must use mode http_ack or kafka_ack (got %q)", tc.Name, tc.Generator.Mode)
 	// The rate is per worker, and an unset worker count means three per CPU
 	// (ResolveGeneratorConnections), so a scenario case states both and stays
 	// at a load a shared machine can carry. A latency block sets the load in its steps instead of
@@ -1280,10 +1280,18 @@ func (tc *TestCase) validateMaxRepeats(ex ScenarioExpect) error {
 	if ex.MaxRepeats != nil && *ex.MaxRepeats < 0 {
 		return fmt.Errorf("expect.max_repeats must be 0 or more, got %d", *ex.MaxRepeats)
 	}
-	if tc.Generator.Mode != "http_ack" || !strings.EqualFold(tc.Generator.Env["GENERATOR_MARK_TRIES"], "true") {
-		return fmt.Errorf("max_repeats tells the subject's repeats from the client's resends by the tries that the generator marks, so it needs the http_ack generator with GENERATOR_MARK_TRIES: \"true\"")
+	if !AcknowledgingMode(tc.Generator.Mode) || !strings.EqualFold(tc.Generator.Env["GENERATOR_MARK_TRIES"], "true") {
+		return fmt.Errorf("max_repeats tells the subject's repeats from the client's resends by the tries that the generator marks, so it needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES: \"true\"")
 	}
 	return nil
+}
+
+// AcknowledgingMode reports whether a generator mode counts the lines its target
+// acknowledged, and says which ones: http_ack, which posts its lines over HTTP,
+// and kafka_ack, which produces the same lines to a Kafka topic that a subject
+// reads. A scenario case judges loss and repeats by those lines.
+func AcknowledgingMode(mode string) bool {
+	return mode == "http_ack" || mode == "kafka_ack"
 }
 
 func (tc *TestCase) validateReceiverExpect(ex ScenarioExpect) error {

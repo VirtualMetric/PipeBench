@@ -35,6 +35,9 @@ jobs:
       - name: Verifier module tests
         run: cd containers/verifier && go test ./...
 
+      - name: Generator module tests
+        run: cd containers/generator && go test ./...
+
       - name: Build generator module
         run: cd containers/generator && go build ./...
 
