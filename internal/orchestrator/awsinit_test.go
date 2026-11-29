@@ -79,3 +79,13 @@ func TestAKinesisAckGeneratorGetsTheAWSEnvironment(t *testing.T) {
 		t.Fatalf("the kafka_ack generator got a cloud environment: %v", got)
 	}
 }
+
+// The file and file_ack generators write files that the subject reads, so both
+// share the /data volume with it.
+func TestTheFileGeneratorsShareTheDataVolume(t *testing.T) {
+	for mode, want := range map[string]bool{"file": true, "file_ack": true, "http_ack": false, "s3_ack": false} {
+		if got := writesFiles(mode); got != want {
+			t.Errorf("writesFiles(%q) = %v, want %v", mode, got, want)
+		}
+	}
+}

@@ -177,13 +177,15 @@ func main() {
 		linesSent, bytesSent, err = runFile(cfg, &clock)
 	case "http":
 		linesSent, bytesSent, err = runHTTP(cfg, &clock)
-	case "http_ack", "kafka_ack", "kinesis_ack", "s3_ack":
+	case "http_ack", "kafka_ack", "kinesis_ack", "s3_ack", "file_ack":
 		// At-least-once HTTP with failover across a list of targets: a line
 		// counts as sent only once a post that carried it was answered 2xx.
 		// kafka_ack produces the same lines to a Kafka topic instead, and a
 		// line counts once the broker acknowledged it (kafkaack.go).
 		// kinesis_ack puts them into a Kinesis stream, and a line counts once
-		// the stream took it (kinesisack.go). s3_ack writes each batch as an
+		// the stream took it (kinesisack.go). file_ack appends each batch to
+		// a file of the worker's own, and a line counts once the file holds it
+		// (fileack.go). s3_ack writes each batch as an
 		// object of an S3 bucket, and a line counts once the bucket took its
 		// object (s3ack.go).
 		linesSent, bytesSent, err = runHTTPAck(cfg, &clock)

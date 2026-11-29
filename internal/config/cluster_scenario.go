@@ -913,7 +913,7 @@ func (tc *TestCase) validateClusterScenario() error {
 	case sc.Expect.MinReceived != 0:
 		return fmt.Errorf("case %q: expect.min_received is for a case without a generator", tc.Name)
 	case !AcknowledgingMode(tc.Generator.Mode):
-		return fmt.Errorf("case %q: a scenario case counts acknowledged lines, so its generator must use mode http_ack, kafka_ack, kinesis_ack or s3_ack (got %q)", tc.Name, tc.Generator.Mode)
+		return fmt.Errorf("case %q: a scenario case counts acknowledged lines, so its generator must use mode http_ack, kafka_ack, kinesis_ack, s3_ack or file_ack (got %q)", tc.Name, tc.Generator.Mode)
 	// The rate is per worker, and an unset worker count means three per CPU
 	// (ResolveGeneratorConnections), so a scenario case states both and stays
 	// at a load a shared machine can carry. A latency block sets the load in its steps instead of
@@ -1375,7 +1375,7 @@ func (tc *TestCase) validateMaxRepeats(ex ScenarioExpect) error {
 		return fmt.Errorf("expect.min_repeats %d is more than max_repeats %d, so no run could pass", *ex.MinRepeats, *ex.MaxRepeats)
 	}
 	if !AcknowledgingMode(tc.Generator.Mode) || !strings.EqualFold(tc.Generator.Env["GENERATOR_MARK_TRIES"], "true") {
-		return fmt.Errorf("max_repeats and min_repeats tell the subject's repeats from the client's resends by the tries that the generator marks, so a case that sets one needs the http_ack, kafka_ack, kinesis_ack or s3_ack generator with GENERATOR_MARK_TRIES: \"true\"")
+		return fmt.Errorf("max_repeats and min_repeats tell the subject's repeats from the client's resends by the tries that the generator marks, so a case that sets one needs the http_ack, kafka_ack, kinesis_ack, s3_ack or file_ack generator with GENERATOR_MARK_TRIES: \"true\"")
 	}
 	floor := ex.MinRepeats != nil
 	for _, own := range ex.Receivers {
@@ -1412,11 +1412,12 @@ func (tc *TestCase) brokerLosingStep() (string, bool) {
 // AcknowledgingMode reports whether a generator mode counts the lines its target
 // acknowledged, and says which ones: http_ack, which posts its lines over HTTP,
 // kafka_ack, which produces the same lines to a Kafka topic that a subject reads,
-// kinesis_ack, which puts them into a Kinesis stream that a subject reads, and
-// s3_ack, which writes them as objects of an S3 bucket that a subject reads. A
-// scenario case judges loss and repeats by those lines.
+// kinesis_ack, which puts them into a Kinesis stream that a subject reads,
+// s3_ack, which writes them as objects of an S3 bucket that a subject reads, and
+// file_ack, which appends them to files that a subject reads. A scenario case
+// judges loss and repeats by those lines.
 func AcknowledgingMode(mode string) bool {
-	return mode == "http_ack" || mode == "kafka_ack" || mode == "kinesis_ack" || mode == "s3_ack"
+	return mode == "http_ack" || mode == "kafka_ack" || mode == "kinesis_ack" || mode == "s3_ack" || mode == "file_ack"
 }
 
 func (tc *TestCase) validateReceiverExpect(ex ScenarioExpect) error {

@@ -349,6 +349,9 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 		}
 		ac.targets = s3AckTargets(s3AckBucket())
 		s3UntoldResends.Store(0)
+	case "file_ack":
+		// One target, the files' path, as the summary and the progress lines name it
+		ac.targets = []string{"file:" + cfg.Target}
 	}
 	if len(ac.targets) == 0 {
 		return 0, 0, errors.New("http_ack: GENERATOR_TARGET names no target")
@@ -421,6 +424,12 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 			return 0, 0, fmt.Errorf("s3_ack: %w", err)
 		}
 		putToS3(client, s3AckBucket(), s3AckPrefix(), ac, slots)
+	case "file_ack":
+		closeFiles, err := appendToFiles(cfg, slots)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer closeFiles()
 	}
 	defer func() {
 		for _, slot := range slots {
@@ -506,7 +515,8 @@ type ackSlot struct {
 	buf    bytes.Buffer
 	// post sends one batch to a target, and answers its status: an HTTP post, for
 	// kafka_ack a produce to the topic (kafkaack.go), for kinesis_ack a put into
-	// the stream (kinesisack.go), and for s3_ack an object of the bucket (s3ack.go)
+	// the stream (kinesisack.go), for s3_ack an object of the bucket (s3ack.go),
+	// and for file_ack a write to the worker's file (fileack.go)
 	post func(target, contentType string, body []byte) (int, error)
 }
 
