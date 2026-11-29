@@ -255,9 +255,11 @@ func (run *ssRun) waitCopiesCurrent(deadline time.Time) (time.Duration, []string
 //   - a stream that some replica reports and no answering replica leads, as one
 //     whose leader the action just ended;
 //   - a stream whose leader reports it short of a copy that it wants, or with a
-//     copy offline or more than copiesLagSlack operations behind. The director
-//     reports offline and behind copies together, so an offline copy within
-//     copiesLagSlack operations of its leader counts as current.
+//     copy offline or behind (shortOfWanted). The director reports offline and
+//     behind copies together, so an offline copy within copiesLagSlack
+//     operations of its leader counts as current in a stream of 3 copies or
+//     more. In a stream of 2 it does not: such a copy is out of the in-sync set,
+//     and a kill of the leader then is a second failure.
 //
 // Only a round in which every running replica answered and none reports a
 // stream, as a director whose replicas keep no copies, has nothing to wait for.
@@ -284,8 +286,8 @@ func copiesShort(round []copiesAnswer) []string {
 				continue
 			}
 			led[name] = true
-			if s.short(s.Desired) {
-				out = append(out, fmt.Sprintf("%s has %d current copies of %d", name, currentCopies(s), s.Desired))
+			if s.shortOfWanted() {
+				out = append(out, fmt.Sprintf("%s has %d current copies of %d", name, s.currentOfWanted(), s.Desired))
 			}
 		}
 	}
