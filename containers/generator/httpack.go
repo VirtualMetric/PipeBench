@@ -66,9 +66,9 @@ type ackResult struct {
 	Steps      []ackStepResult `json:"steps,omitempty"`
 	FirstAckNs int64           `json:"first_ack_ns,omitempty"`
 	LastAckNs  int64           `json:"last_ack_ns,omitempty"`
-	// UntoldResends is kinesis_ack's count of lines that the stream may hold
-	// twice under one try mark, once the mark stopped at maxTryMark
-	// (kinesisack.go). The receivers would count those copies as the subject's
+	// UntoldResends is kinesis_ack's and s3_ack's count of lines that the stream
+	// or the bucket may hold twice under one try mark, once the mark stopped at
+	// maxTryMark (kinesisack.go, s3ack.go). The receivers would count those copies as the subject's
 	// repeats, so the harness fails a run that has any.
 	UntoldResends int64 `json:"untold_resends,omitempty"`
 }
@@ -343,6 +343,9 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 			return 0, 0, fmt.Errorf("kinesis_ack: GENERATOR_LINE_SIZE %d is more than a Kinesis record holds (%d)", cfg.LineSize, kinesisLineSizeLimit)
 		}
 		kinesisUntoldResends.Store(0)
+	case "s3_ack":
+		ac.targets = s3AckTargets(s3AckBucket())
+		s3UntoldResends.Store(0)
 	}
 	if len(ac.targets) == 0 {
 		return 0, 0, errors.New("http_ack: GENERATOR_TARGET names no target")
@@ -409,6 +412,12 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 			return 0, 0, fmt.Errorf("kinesis_ack: %w", err)
 		}
 		putToKinesis(client, kinesisStream(), ac, slots)
+	case "s3_ack":
+		client, err := newS3AckClient(cfg)
+		if err != nil {
+			return 0, 0, fmt.Errorf("s3_ack: %w", err)
+		}
+		putToS3(client, s3AckBucket(), s3AckPrefix(), ac, slots)
 	}
 	defer func() {
 		for _, slot := range slots {
@@ -455,8 +464,11 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 		LastAckNs:           stats.lastAck.Load(),
 	}
 	stats.mu.Unlock()
-	if cfg.Mode == "kinesis_ack" {
+	switch cfg.Mode {
+	case "kinesis_ack":
 		res.UntoldResends = kinesisUntoldResends.Load()
+	case "s3_ack":
+		res.UntoldResends = s3UntoldResends.Load()
 	}
 	lastAckResult = res
 	return res.LinesAcked, stats.ackedB.Load(), nil
@@ -490,8 +502,8 @@ type ackSlot struct {
 	client *http.Client
 	buf    bytes.Buffer
 	// post sends one batch to a target, and answers its status: an HTTP post, for
-	// kafka_ack a produce to the topic (kafkaack.go), and for kinesis_ack a put
-	// into the stream (kinesisack.go)
+	// kafka_ack a produce to the topic (kafkaack.go), for kinesis_ack a put into
+	// the stream (kinesisack.go), and for s3_ack an object of the bucket (s3ack.go)
 	post func(target, contentType string, body []byte) (int, error)
 }
 

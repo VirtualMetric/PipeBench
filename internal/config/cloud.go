@@ -390,6 +390,10 @@ func (tc *TestCase) validateCloud() error {
 			if tc.AWS == nil {
 				return fmt.Errorf("case %q: generator mode \"kinesis_ack\" requires an `aws:` block with its stream", tc.Name)
 			}
+		case "s3_ack":
+			if tc.AWS == nil && tc.Minio == nil {
+				return fmt.Errorf("case %q: generator mode \"s3_ack\" requires an `aws:` or `minio:` block", tc.Name)
+			}
 		}
 	}
 	for _, r := range tc.AllReceivers() {
