@@ -386,6 +386,10 @@ func (tc *TestCase) validateCloud() error {
 			if tc.Azure == nil {
 				return fmt.Errorf("case %q: generator mode \"azure_blob\" requires an `azure:` block", tc.Name)
 			}
+		case "kinesis_ack":
+			if tc.AWS == nil {
+				return fmt.Errorf("case %q: generator mode \"kinesis_ack\" requires an `aws:` block with its stream", tc.Name)
+			}
 		}
 	}
 	for _, r := range tc.AllReceivers() {

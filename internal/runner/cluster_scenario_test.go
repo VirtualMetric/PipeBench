@@ -344,6 +344,23 @@ func TestParseGeneratorAck(t *testing.T) {
 	}
 }
 
+// A kinesis_ack generator counts the lines that it may have put twice under one
+// try mark, once its marks stopped at 63. The receivers would count those copies
+// as the subject's repeats, so the run fails, and says why. A run without any
+// passes on.
+func TestARunWhoseGeneratorMayHavePutLinesTwiceUnderOneTryFails(t *testing.T) {
+	g := parseGeneratorAck(`{"lines_sent": 30, "ack": {"lines_acked": 30, "untold_resends": 12}}`)
+	if g == nil || g.Ack == nil || g.Ack.UntoldResends != 12 {
+		t.Fatalf("parseGeneratorAck: %+v", g)
+	}
+	if why := untoldResendsFailure(g); !strings.Contains(why, "12 lines twice under one try mark") {
+		t.Fatalf("untoldResendsFailure = %q", why)
+	}
+	if why := untoldResendsFailure(parseGeneratorAck(`{"lines_sent": 30, "ack": {"lines_acked": 30}}`)); why != "" {
+		t.Fatalf("a run without untold resends failed: %q", why)
+	}
+}
+
 func TestProgressLineMatches(t *testing.T) {
 	line := `PROGRESS t_ms=1792775180000 acked=12340 unacked=0 requests=1300 failures=6 failovers=6 pending=10 last_ack_ns=1792775179999000000 last_error="x"`
 	m := progressRE.FindStringSubmatch(line)

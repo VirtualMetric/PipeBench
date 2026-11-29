@@ -235,7 +235,21 @@ type generatorAck struct {
 			Max   int64 `json:"max"`
 		} `json:"ack_latency_ms"`
 		AckLatencyMaxPerSec []int64 `json:"ack_latency_max_ms_per_second"`
+		// UntoldResends is the lines that the generator may have put twice
+		// under one try mark, once its marks stopped at 63 (kinesis_ack)
+		UntoldResends int64 `json:"untold_resends"`
 	} `json:"ack"`
+}
+
+// untoldResendsFailure is why a run whose generator may have put lines twice
+// under one try mark fails, or "" when it did not. The receivers count such
+// copies as the subject's repeats, so the run can't judge the subject.
+func untoldResendsFailure(g *generatorAck) string {
+	if g == nil || g.Ack == nil || g.Ack.UntoldResends == 0 {
+		return ""
+	}
+
+	return fmt.Sprintf("the generator may have put %d lines twice under one try mark: a batch needed more tries than its marks tell apart (63), so the receivers can't tell those copies from the subject's repeats", g.Ack.UntoldResends)
 }
 
 // genProgress is the last PROGRESS line the http_ack generator wrote.
@@ -2313,6 +2327,9 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 			gen.Ack.LinesAcked, gen.Ack.Requests, gen.Ack.Failures, gen.Ack.Failovers, gen.Ack.LinesUnacked)
 	} else {
 		sr.failures = append(sr.failures, "the generator's acknowledgement summary is missing")
+	}
+	if why := untoldResendsFailure(gen); why != "" {
+		sr.failures = append(sr.failures, why)
 	}
 
 	// Drain: wait until every acknowledged line arrived at every receiver,
