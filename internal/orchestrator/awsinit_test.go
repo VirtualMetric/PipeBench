@@ -57,3 +57,17 @@ func TestWriteAWSInitSeedDelayAndToday(t *testing.T) {
 		t.Fatalf("explicit .gz extension missing:\n%s", out)
 	}
 }
+
+// A kinesis_ack generator puts its lines into a stream of the AWS emulator, so it
+// gets the emulator's endpoint, region and credentials, as a kinesis receiver
+// does. Without them its SDK would find no region and no credentials.
+func TestAKinesisAckGeneratorGetsTheAWSEnvironment(t *testing.T) {
+	aws := map[string]string{"AWS_REGION": "us-east-1"}
+	minio := map[string]string{"AWS_REGION": "minio"}
+	if got := cloudEnvForMode("kinesis_ack", aws, minio, nil); got["AWS_REGION"] != "us-east-1" {
+		t.Fatalf("the kinesis_ack generator got %v, not the AWS emulator's environment", got)
+	}
+	if got := cloudEnvForMode("kafka_ack", aws, minio, nil); got != nil {
+		t.Fatalf("the kafka_ack generator got a cloud environment: %v", got)
+	}
+}

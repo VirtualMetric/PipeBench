@@ -108,7 +108,7 @@ func cloudEnvForMode(mode string, awsEnv, minioEnv, azureEnv map[string]string) 
 			return awsEnv
 		}
 		return minioEnv
-	case "sqs", "kinesis", "cloudwatch":
+	case "sqs", "kinesis", "cloudwatch", "kinesis_ack":
 		return awsEnv
 	case "azure_blob":
 		return azureEnv
