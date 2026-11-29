@@ -481,7 +481,11 @@ func TestKillAllAndRevisionUpdateValidation(t *testing.T) {
 		"copies for another action": {func(tc *TestCase) {
 			tc.SharedState.Mode = SharedStateModeStoreCluster
 			tc.SharedState.MinCopies = 2
-		}, "only used by the scale_out_in action"},
+		}, "min_copies is only used by the scale_out_in, rolling_kill and rolling_restart actions"},
+		"scaled-out copies for a rolling action": {func(tc *TestCase) {
+			tc.SharedState.Action = SharedStateActionRollingKill
+			tc.SharedState.ScaledOutCopies = 3
+		}, "scaled_out_copies is only used by the scale_out_in action"},
 		"copies without a store cluster": {func(tc *TestCase) {
 			tc.SharedState.Action = SharedStateActionScaleOutIn
 			tc.SharedState.ScaledOutCopies = 3
@@ -501,6 +505,23 @@ func TestKillAllAndRevisionUpdateValidation(t *testing.T) {
 				t.Fatalf("Validate = %v, want an error that says %q", err, c.want)
 			}
 		})
+	}
+}
+
+// TestRollingActionsTakeMinCopies: a rolling action reads min_copies as the
+// floor of its wait for the copies, in any mode, since the wait runs in every
+// mode (VM-9219).
+func TestRollingActionsTakeMinCopies(t *testing.T) {
+	for _, action := range []string{SharedStateActionRollingKill, SharedStateActionRollingRestart} {
+		for _, mode := range []string{"", SharedStateModeStoreCluster} {
+			tc := sharedStateCase()
+			tc.SharedState.Action = action
+			tc.SharedState.Mode = mode
+			tc.SharedState.MinCopies = 2
+			if err := tc.Validate(); err != nil {
+				t.Errorf("min_copies with %s in mode %q was refused: %v", action, mode, err)
+			}
+		}
 	}
 }
 

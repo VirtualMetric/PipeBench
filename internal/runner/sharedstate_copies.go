@@ -235,15 +235,27 @@ func (run *ssRun) waitStreamCopies(want int, deadline time.Time) []string {
 	}
 }
 
-// waitCopiesCurrent waits until a round of every running replica's /health
-// finds every stream with all the copies that its leader wants, current
-// (copiesShort). It returns how long it waited, and what was short at the last
-// look, empty when nothing was.
+// waitCopiesCurrent waits until two rounds in a row of every running replica's
+// /health find every stream with all the copies that its leader wants, current,
+// and at least min_copies of them (copiesShort), as a wait_copies step with
+// copies: wanted waits. A leader can call a copy current for a moment while it
+// is still out of the in-sync set, and one round would then pass. It returns
+// how long it waited, and what was short at the last look, empty when nothing
+// was.
 func (run *ssRun) waitCopiesCurrent(deadline time.Time) (time.Duration, []string) {
 	start := time.Now()
+	current := 0
 	for {
-		short := copiesShort(run.steps.copiesRound())
-		if len(short) == 0 || time.Now().After(deadline) || sleepCtx(run.r.ctx, time.Second) != nil {
+		short := copiesShort(run.steps.copiesRound(), run.ss.MinCopies)
+		if len(short) > 0 {
+			current = 0
+		} else if current++; current == 2 {
+			return time.Since(start), nil
+		}
+		if time.Now().After(deadline) || sleepCtx(run.r.ctx, time.Second) != nil {
+			if len(short) == 0 {
+				short = []string{"only the last round of reads found every stream's copies current, and the wait needs two rounds in a row"}
+			}
 			return time.Since(start), short
 		}
 	}
@@ -259,11 +271,17 @@ func (run *ssRun) waitCopiesCurrent(deadline time.Time) (time.Duration, []string
 //     behind copies together, so an offline copy within copiesLagSlack
 //     operations of its leader counts as current in a stream of 3 copies or
 //     more. In a stream of 2 it does not: such a copy is out of the in-sync set,
-//     and a kill of the leader then is a second failure.
+//     and a kill of the leader then is a second failure;
+//   - a stream whose leader wants fewer copies than minCopies (shared_state.min_copies;
+//     0 sets no floor). The director makes a stream with one copy and raises it
+//     later, so without a floor a stream of one copy would pass;
+//   - a replica that says that a member is behind (cluster.members_behind). A
+//     stream's leader can call a copy current just after its member restarted
+//     with nothing, and the member knows better.
 //
 // Only a round in which every running replica answered and none reports a
 // stream, as a director whose replicas keep no copies, has nothing to wait for.
-func copiesShort(round []copiesAnswer) []string {
+func copiesShort(round []copiesAnswer, minCopies int) []string {
 	if len(round) == 0 {
 		return []string{"no replica runs"}
 	}
@@ -280,14 +298,20 @@ func copiesShort(round []copiesAnswer) []string {
 			out = append(out, a.replica+" answered /health with something else than its health")
 			continue
 		}
+		if len(h.MembersBehind) > 0 {
+			out = append(out, fmt.Sprintf("%s says that these members are behind: %s", a.replica, strings.Join(h.MembersBehind, ", ")))
+		}
 		for name, s := range h.Copies {
 			reported[name] = true
 			if s.Leader != a.member {
 				continue
 			}
 			led[name] = true
-			if s.shortOfWanted() {
+			switch {
+			case s.shortOfWanted():
 				out = append(out, fmt.Sprintf("%s has %d current copies of %d", name, s.currentOfWanted(), s.Desired))
+			case s.Desired < minCopies:
+				out = append(out, fmt.Sprintf("%s wants %d copies, fewer than min_copies %d", name, s.Desired, minCopies))
 			}
 		}
 	}

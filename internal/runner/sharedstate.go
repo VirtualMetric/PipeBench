@@ -95,9 +95,10 @@ func (r *Runner) runDirectorSharedStateCorrectness(tc *config.TestCase, subject 
 		CPULimit:         r.runCPULimit,
 		MemLimit:         r.runMemLimit,
 		// The replicas are the subject. Everything around them is held to a
-		// core and a gigabyte each, so a run cannot take the machine over.
+		// core each, and a gigabyte or the case's helper_mem_limit, so a run
+		// cannot take the machine over.
 		HelperCPULimit: "1",
-		HelperMemLimit: "1g",
+		HelperMemLimit: ssHelperMemLimit(tc.SharedState),
 	})
 	if err != nil {
 		return results.RunResult{}, fmt.Errorf("compose setup: %w", err)
@@ -170,6 +171,15 @@ func (r *Runner) runDirectorSharedStateCorrectness(tc *config.TestCase, subject 
 	}
 	fmt.Printf("  done. results → %s\n", dir)
 	return result, nil
+}
+
+// ssHelperMemLimit is the memory of each container beside the replicas: the
+// case's helper_mem_limit, or a gigabyte.
+func ssHelperMemLimit(ss *config.SharedStateConfig) string {
+	if ss != nil && ss.HelperMemLimit != "" {
+		return ss.HelperMemLimit
+	}
+	return "1g"
 }
 
 func sharedStateActionLabel(action string) string {

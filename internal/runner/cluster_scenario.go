@@ -93,6 +93,27 @@ type pendingCount struct {
 	// the drain: the lines that were still on their way at the step. It is
 	// nil when the count after the drain could not be read.
 	ArrivedLater *int64 `json:"arrived_later,omitempty"`
+	// Min is the fewest lines that must have been on their way at the step
+	// (the step's min), and Soft makes a count below it a note.
+	Min  *int64 `json:"min,omitempty"`
+	Soft bool   `json:"soft,omitempty"`
+}
+
+// judgePending returns why a count_pending count is below the step's min, or
+// "". A count that could not be finished is below any min: the case can't say
+// that the records it needed were there.
+func judgePending(p pendingCount) string {
+	if p.Min == nil {
+		return ""
+	}
+	if p.ArrivedLater == nil {
+		return fmt.Sprintf("%s: the lines still on their way at the step could not be counted after the drain, so min %d is not known to hold", p.Name, *p.Min)
+	}
+	if *p.ArrivedLater < *p.Min {
+		return fmt.Sprintf("%s: %d lines sent before mark %q were still on their way at the step, fewer than min %d, so the case did not test what it needs them for",
+			p.Name, *p.ArrivedLater, p.Mark, *p.Min)
+	}
+	return ""
 }
 
 // arrivedCheck is one expect_arrived step: the lines sent between two marks
@@ -155,6 +176,33 @@ func judgeArrived(c arrivedCheck, arrived, compared int64) string {
 			c.Name, arrived, c.SentAfter, c.SentBefore, at, share, compared, c.CompareTo, *c.MaxShare)
 	}
 	return ""
+}
+
+// countPendingAfterDrain counts each count_pending step again, now that every
+// line that will arrive has arrived: the lines that arrived after the step
+// were still on their way when it ran. A count below the step's min fails the
+// run, or is a note when the step is soft.
+func (sr *scenarioRun) countPendingAfterDrain() {
+	for i := range sr.pending {
+		p := &sr.pending[i]
+		ls, err := sr.receiverLatency(time.Time{}, p.SentBefore)
+		if err != nil {
+			sr.notes = append(sr.notes, fmt.Sprintf("count_pending %s: could not read the receiver's counts after the drain, so it has no count: %v", p.Name, err))
+			fmt.Printf("  %s: could not be counted after the drain (%v)\n", p.Name, err)
+		} else {
+			later := arrivedSince(p.Arrived, int64(ls.Count))
+			p.ArrivedLater = &later
+			fmt.Printf("  %s: %d lines sent before mark %q were still on their way at %s and arrived after it\n",
+				p.Name, later, p.Mark, p.CountedAt.UTC().Format("15:04:05.000"))
+		}
+		if reason := judgePending(*p); reason != "" {
+			if p.Soft {
+				sr.notes = append(sr.notes, reason)
+			} else {
+				sr.failures = append(sr.failures, reason)
+			}
+		}
+	}
 }
 
 // arrivedSince is how many lines arrived between a count_pending step and
@@ -331,6 +379,10 @@ type scenarioRun struct {
 
 	imageID     string
 	imageLabels map[string]string
+
+	// copyOutKills counts the kills that waited for a copy out of the in-sync
+	// set (wait_copy_out), and copyOutFound the ones that found one.
+	copyOutKills, copyOutFound int
 
 	// loadPaused says whether a pause_load step froze the load.
 	loadPaused bool
@@ -1261,7 +1313,7 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 		if err != nil {
 			return false, fmt.Sprintf("could not read the receiver's counts: %v", err), nil
 		}
-		sr.pending = append(sr.pending, pendingCount{Name: st.Record, Mark: st.SentBefore, SentBefore: before, CountedAt: time.Now(), Arrived: int64(ls.Count)})
+		sr.pending = append(sr.pending, pendingCount{Name: st.Record, Mark: st.SentBefore, SentBefore: before, CountedAt: time.Now(), Arrived: int64(ls.Count), Min: st.Min, Soft: st.Soft})
 		return true, fmt.Sprintf("%d lines sent before mark %q had arrived; the ones still on their way are counted after the drain", ls.Count, st.SentBefore), nil
 
 	case "wait_stable":
@@ -1421,6 +1473,15 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		if sig == "" {
 			sig = "SIGKILL"
 		}
+		found := ""
+		if st.WaitCopyOut != "" {
+			d, _ := time.ParseDuration(st.WaitCopyOut)
+			said, err := sr.waitCopyOut(n, d, st.Record)
+			if err != nil {
+				return false, "", err
+			}
+			found = " " + said
+		}
 		sr.disrupt(i, "kill "+sig, n)
 		// SIGCONT wakes a node that SIGSTOP froze; every other signal this
 		// step sends takes the node out of service.
@@ -1432,7 +1493,7 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		if err := dockerCmd(sr.ctx, 30*time.Second, "kill", "-s", sig, c); err != nil {
 			return false, fmt.Sprintf("docker kill -s %s %s: %v", sig, c, err), nil
 		}
-		return true, fmt.Sprintf("sent %s to node %d", sig, n), nil
+		return true, fmt.Sprintf("sent %s to node %d%s", sig, n, found), nil
 	case "stop":
 		sr.disrupt(i, "stop", n)
 		sr.down[n] = true
@@ -2382,21 +2443,8 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	}
 	sr.checkRefusals()
 	// The count_pending steps: count again, now that every line that will
-	// arrive has arrived. The lines that arrived after the step were still
-	// on their way when it ran.
-	for i := range sr.pending {
-		p := &sr.pending[i]
-		ls, err := sr.receiverLatency(time.Time{}, p.SentBefore)
-		if err != nil {
-			sr.notes = append(sr.notes, fmt.Sprintf("count_pending %s: could not read the receiver's counts after the drain, so it has no count: %v", p.Name, err))
-			fmt.Printf("  %s: could not be counted after the drain (%v)\n", p.Name, err)
-			continue
-		}
-		later := arrivedSince(p.Arrived, int64(ls.Count))
-		p.ArrivedLater = &later
-		fmt.Printf("  %s: %d lines sent before mark %q were still on their way at %s and arrived after it\n",
-			p.Name, later, p.Mark, p.CountedAt.UTC().Format("15:04:05.000"))
-	}
+	// arrive has arrived.
+	sr.countPendingAfterDrain()
 	// The receiver counts lines by when they were sent, whether or not the
 	// client had them confirmed. The client retries a batch until it is
 	// confirmed, so only lines still unconfirmed at the end of the run can be
@@ -2562,6 +2610,9 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 		v.reasons = append(v.reasons, reason)
 	}
 	v.reasons = append(v.reasons, judgeThroughput(rep.WindowRates, ex.Throughput)...)
+	if reason := judgeCopyOutKills(sr.copyOutFound, sr.copyOutKills, ex.MinKillsWithCopyOut); reason != "" {
+		v.reasons = append(v.reasons, reason)
+	}
 	// A judged rows check that never ran fails here instead of passing
 	// unseen.
 	if reason, _ := judgeRows(rep.Rows, ex.MaxMissingRows, ex.MaxRowsTwice); reason != "" {

@@ -54,3 +54,22 @@ func TestNextOnReadyPortValidation(t *testing.T) {
 		t.Errorf("next_on_ready_port 70000: got %v, want a refusal", err)
 	}
 }
+
+// TestHelperMemLimitValidation: shared_state.helper_mem_limit is a size that
+// Docker Compose takes, as store_mem_limit is (VM-9219).
+func TestHelperMemLimitValidation(t *testing.T) {
+	for _, ok := range []string{"", "4g", "1536m", "2048"} {
+		tc := sharedStateCase()
+		tc.SharedState.HelperMemLimit = ok
+		if err := tc.Validate(); err != nil {
+			t.Errorf("helper_mem_limit %q was refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"4 GB", "0g", "-1g", "lots"} {
+		tc := sharedStateCase()
+		tc.SharedState.HelperMemLimit = bad
+		if err := tc.Validate(); err == nil || !strings.Contains(err.Error(), "helper_mem_limit") {
+			t.Errorf("helper_mem_limit %q: got %v, want an error about helper_mem_limit", bad, err)
+		}
+	}
+}

@@ -39,6 +39,28 @@ func TestValidateClusterScenarioAcceptsAValidCase(t *testing.T) {
 	}
 }
 
+// A kill takes wait_copy_out, and expect.min_kills_with_copy_out counts the
+// kills that found a copy out of the in-sync set (VM-9219).
+func TestValidateClusterScenarioAcceptsAKillThatWaitsForACopyOut(t *testing.T) {
+	tc := validScenarioCase()
+	tc.Cluster.Scenario.Steps[2].WaitCopyOut = "60s"
+	tc.Cluster.Scenario.Expect.MinKillsWithCopyOut = 1
+	if err := tc.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+// A count_pending step takes a min: the fewest lines that must have been on
+// their way at the step (VM-9219).
+func TestValidateClusterScenarioAcceptsAMinOnCountPending(t *testing.T) {
+	tc := validScenarioCase()
+	least := int64(1)
+	tc.Cluster.Scenario.Steps[10].Min = &least
+	if err := tc.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
 func TestValidateClusterScenarioAcceptsARedisWitness(t *testing.T) {
 	tc := validScenarioCase()
 	tc.Cluster.Scenario.Witness = "redis"
@@ -132,11 +154,24 @@ func TestValidateClusterScenarioRejects(t *testing.T) {
 			steps := tc.Cluster.Scenario.Steps
 			tc.Cluster.Scenario.Steps = append([]ScenarioStep{steps[9]}, steps...)
 		}, "which no earlier step sets"},
-		"sent_before on another action":       {func(tc *TestCase) { tc.Cluster.Scenario.Steps[3].SentBefore = "end" }, "only applies to count_pending"},
-		"count_pending without sent_before":   {func(tc *TestCase) { tc.Cluster.Scenario.Steps[10].SentBefore = "" }, "needs sent_before"},
-		"count_pending naming no mark":        {func(tc *TestCase) { tc.Cluster.Scenario.Steps[10].SentBefore = "ghost" }, "which no earlier step sets"},
-		"count_pending without a record name": {func(tc *TestCase) { tc.Cluster.Scenario.Steps[10].Record = "" }, "needs record"},
-		"count_pending without a load":        {func(tc *TestCase) { tc.Generator = GeneratorConfig{} }, "has no generator"},
+		"sent_before on another action":        {func(tc *TestCase) { tc.Cluster.Scenario.Steps[3].SentBefore = "end" }, "only applies to count_pending"},
+		"count_pending without sent_before":    {func(tc *TestCase) { tc.Cluster.Scenario.Steps[10].SentBefore = "" }, "needs sent_before"},
+		"count_pending naming no mark":         {func(tc *TestCase) { tc.Cluster.Scenario.Steps[10].SentBefore = "ghost" }, "which no earlier step sets"},
+		"count_pending without a record name":  {func(tc *TestCase) { tc.Cluster.Scenario.Steps[10].Record = "" }, "needs record"},
+		"count_pending without a load":         {func(tc *TestCase) { tc.Generator = GeneratorConfig{} }, "has no generator"},
+		"wait_copy_out on another step":        {func(tc *TestCase) { tc.Cluster.Scenario.Steps[4].WaitCopyOut = "60s" }, "wait_copy_out only applies to kill"},
+		"wait_copy_out that is not a duration": {func(tc *TestCase) { tc.Cluster.Scenario.Steps[2].WaitCopyOut = "a minute" }, "wait_copy_out must be a duration above 0"},
+		"wait_copy_out of nothing":             {func(tc *TestCase) { tc.Cluster.Scenario.Steps[2].WaitCopyOut = "0s" }, "wait_copy_out must be a duration above 0"},
+		"a floor on kills that never wait":     {func(tc *TestCase) { tc.Cluster.Scenario.Expect.MinKillsWithCopyOut = 1 }, "from 0 to the 0 kill steps with wait_copy_out"},
+		"a floor above the kills that wait": {func(tc *TestCase) {
+			tc.Cluster.Scenario.Steps[2].WaitCopyOut = "60s"
+			tc.Cluster.Scenario.Expect.MinKillsWithCopyOut = 2
+		}, "from 0 to the 1 kill steps with wait_copy_out"},
+		"a negative floor": {func(tc *TestCase) { tc.Cluster.Scenario.Expect.MinKillsWithCopyOut = -1 }, "min_kills_with_copy_out is -1"},
+		"count_pending with a negative min": {func(tc *TestCase) {
+			least := int64(-1)
+			tc.Cluster.Scenario.Steps[10].Min = &least
+		}, "min must not be negative"},
 		"log and logs together": {func(tc *TestCase) {
 			tc.Cluster.Scenario.Steps[9].Logs = []string{"stopping collector"}
 		}, "name one of them"},
@@ -457,7 +492,7 @@ func TestValidateClusterScenarioRejectsBadReceiverExpectations(t *testing.T) {
 		}, "sent_after only applies to expect_arrived"},
 		"min on another step": {func(tc *TestCase) {
 			tc.Cluster.Scenario.Steps[6].Min = int64p(1)
-		}, "min only applies to expect_arrived"},
+		}, "min only applies to count_pending, expect_arrived, receiver_refuse"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
