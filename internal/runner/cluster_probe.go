@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/VirtualMetric/PipeBench/internal/config"
 )
 
 // healthDoc is the part of the director's /health answer the prober reads.
@@ -118,6 +120,14 @@ const maxStreamCopies = 5
 // at most) and every copy current. A round in which no node reports a stream
 // is not complete.
 func copiesComplete(r healthRound) bool {
+	return copiesCompleteFor(r, config.StepCopiesMembers)
+}
+
+// copiesCompleteFor is copiesComplete for the copies a step waits for (ScenarioStep.Copies): with
+// "wanted", each stream needs the copies that its leader wants, not one on every member. A cluster
+// of named nodes that keeps 2 copies of each stream then counts as complete once every stream has
+// both, current.
+func copiesCompleteFor(r healthRound, copies string) bool {
 	streams := map[string]bool{}
 	led := map[string]bool{}
 	for _, h := range r.Nodes {
@@ -129,7 +139,11 @@ func copiesComplete(r healthRound) bool {
 			if s.Leader != h.Name {
 				continue
 			}
-			if s.short(h.ExpectedCopies) {
+			expected := h.ExpectedCopies
+			if copies == config.StepCopiesWanted {
+				expected = s.Desired
+			}
+			if s.short(expected) {
 				return false
 			}
 			led[name] = true

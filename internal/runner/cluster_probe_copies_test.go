@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/VirtualMetric/PipeBench/internal/config"
 )
 
 // A node's /health answer gives each stream's copies as the node sees them,
@@ -88,5 +90,38 @@ func TestDescribeCopiesNamesTheStreamsWithoutALeader(t *testing.T) {
 	}
 	if strings.Contains(got, "OBJ_x, led") {
 		t.Fatalf("describeCopies = %q, and it named a stream that has a leader", got)
+	}
+}
+
+// With copies "wanted", each stream needs the copies that its leader wants: a cluster of six named
+// nodes that keeps 2 copies of each stream is complete once every stream has both, current. A copy
+// that fell out of the in-sync set is offline and far behind, and makes the stream short (VM-9219).
+// The default still wants a copy on every member, five at most.
+func TestCopiesCompleteForTheWantedCopies(t *testing.T) {
+	node := func(name string, copies map[string]streamCopies) nodeHealth {
+		return nodeHealth{Name: name, Reachable: true, Clustered: true, ExpectedCopies: 5, Copies: copies}
+	}
+	two := healthRound{Nodes: []nodeHealth{
+		node("1", map[string]streamCopies{"VM_INTAKE_1": {Leader: "1", Desired: 2, Actual: 2}}),
+		node("2", map[string]streamCopies{"VM_INTAKE_2": {Leader: "2", Desired: 2, Actual: 2, Offline: 1, MaxLag: 1}}),
+	}}
+	if !copiesCompleteFor(two, config.StepCopiesWanted) {
+		t.Error("every stream has both of the 2 copies it wants, and wanted says it is short")
+	}
+	if copiesCompleteFor(two, config.StepCopiesMembers) || copiesComplete(two) {
+		t.Error("a cluster of six that keeps 2 copies counts as complete for members")
+	}
+	behind := healthRound{Nodes: []nodeHealth{
+		node("1", map[string]streamCopies{"VM_INTAKE_1": {Leader: "1", Desired: 2, Actual: 2}}),
+		node("4", map[string]streamCopies{"VM_INTAKE_4": {Leader: "4", Desired: 2, Actual: 2, Offline: 1, OfflinePeers: []string{"1"}, MaxLag: 5000}}),
+	}}
+	if copiesCompleteFor(behind, config.StepCopiesWanted) {
+		t.Error("a stream whose partner copy is far behind counts as complete")
+	}
+	missing := healthRound{Nodes: []nodeHealth{
+		node("1", map[string]streamCopies{"VM_INTAKE_1": {Leader: "1", Desired: 2, Actual: 1}}),
+	}}
+	if copiesCompleteFor(missing, config.StepCopiesWanted) {
+		t.Error("a stream that lacks one of its 2 copies counts as complete")
 	}
 }

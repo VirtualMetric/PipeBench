@@ -294,3 +294,29 @@ func TestValidateWaitCopies(t *testing.T) {
 		t.Errorf("Validate with a wait_copies step: %v", err)
 	}
 }
+
+// TestValidateStepCopies checks copies: "members" or "wanted", on a wait_copies step or on a
+// rolling_restart with wait_copies, and nowhere else (VM-9219).
+func TestValidateStepCopies(t *testing.T) {
+	tc := upgradeScenarioCase()
+	tc.Cluster.Nodes = 3
+	for _, copies := range []string{StepCopiesMembers, StepCopiesWanted} {
+		tc.Cluster.Scenario.Steps = []ScenarioStep{{Do: "wait_ready"}, {Do: "start_load"}, {Do: "wait_copies", Copies: copies}, {Do: "rolling_restart", Image: "subject", WaitCopies: true, Copies: copies}}
+		if err := tc.Validate(); err != nil {
+			t.Errorf("Validate with copies %q: %v", copies, err)
+		}
+	}
+	for _, c := range []struct {
+		step ScenarioStep
+		want string
+	}{
+		{ScenarioStep{Do: "wait_copies", Copies: "all"}, `copies must be "members" or "wanted"`},
+		{ScenarioStep{Do: "rolling_restart", Image: "subject", Copies: StepCopiesWanted}, "copies applies to a rolling_restart only with wait_copies"},
+		{ScenarioStep{Do: "wait_stable", Copies: StepCopiesWanted}, "copies only applies to rolling_restart, wait_copies"},
+	} {
+		tc.Cluster.Scenario.Steps = []ScenarioStep{{Do: "wait_ready"}, {Do: "start_load"}, {Do: "rolling_restart", Image: "subject"}, c.step}
+		if err := tc.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("Validate with %+v = %v, want an error that %s", c.step, err, c.want)
+		}
+	}
+}

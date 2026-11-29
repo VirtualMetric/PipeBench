@@ -520,6 +520,13 @@ type ScenarioStep struct {
 	// does wait_copies waits the same way once, for up to within (default
 	// 120s), and fails when the copies are not all there by then.
 	WaitCopies bool `yaml:"wait_copies"`
+	// Copies says how many copies a wait_copies step, or a rolling_restart with
+	// wait_copies, waits for: "members" (the default), as many as the cluster
+	// has members, five at most; or "wanted", as many as each stream's leader
+	// wants, for a cluster that keeps fewer copies than it has members, such as
+	// one of named nodes with vmmq.cluster.copies set. Either way no copy may be
+	// offline or more than a few operations behind.
+	Copies string `yaml:"copies"`
 	// Leave is how much free space a fill_disk step leaves on the node's disk
 	// (default 1m).
 	Leave string `yaml:"leave"`
@@ -1472,6 +1479,7 @@ var stepFieldOwners = []struct {
 	{"version", func(s ScenarioStep) bool { return s.Version != "" }, map[string]bool{"wait_version": true}},
 	{"pause_load_at_stop", func(s ScenarioStep) bool { return s.PauseLoadAtStop }, map[string]bool{"rolling_restart": true}},
 	{"wait_copies", func(s ScenarioStep) bool { return s.WaitCopies }, map[string]bool{"rolling_restart": true}},
+	{"copies", func(s ScenarioStep) bool { return s.Copies != "" }, map[string]bool{"wait_copies": true, "rolling_restart": true}},
 	{"leave", func(s ScenarioStep) bool { return s.Leave != "" }, map[string]bool{"fill_disk": true}},
 	{"disk_bps", func(s ScenarioStep) bool { return s.DiskBPS != "" }, map[string]bool{"slow_disk": true}},
 	{"disk_iops", func(s ScenarioStep) bool { return s.DiskIOPS != 0 }, map[string]bool{"slow_disk": true}},
@@ -1486,7 +1494,21 @@ var stepFieldOwners = []struct {
 	{"max_share", func(s ScenarioStep) bool { return s.MaxShare != nil }, map[string]bool{"expect_arrived": true}},
 }
 
+// Copies values of a step (ScenarioStep.Copies).
+const (
+	StepCopiesMembers = "members"
+	StepCopiesWanted  = "wanted"
+)
+
 func checkStepFieldOwners(st ScenarioStep) error {
+	switch st.Copies {
+	case "", StepCopiesMembers, StepCopiesWanted:
+	default:
+		return fmt.Errorf("copies must be %q or %q, not %q", StepCopiesMembers, StepCopiesWanted, st.Copies)
+	}
+	if st.Copies != "" && st.Do == "rolling_restart" && !st.WaitCopies {
+		return fmt.Errorf("copies applies to a rolling_restart only with wait_copies")
+	}
 	for _, o := range stepFieldOwners {
 		if o.set(st) && !o.actions[st.Do] {
 			names := make([]string, 0, len(o.actions))

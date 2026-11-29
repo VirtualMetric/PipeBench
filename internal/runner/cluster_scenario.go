@@ -803,7 +803,7 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 		// Every stream has all its copies, as its leader reports them
 		within := st.DurationOr("within", 120*time.Second)
 		waited := time.Now()
-		round, ok, err := sr.waitRound(within, func(r healthRound) bool { return sr.healthy(r) && copiesComplete(r) })
+		round, ok, err := sr.waitRound(within, func(r healthRound) bool { return sr.healthy(r) && copiesCompleteFor(r, st.Copies) })
 		if err != nil {
 			return false, "", err
 		}
@@ -1972,7 +1972,7 @@ func (sr *scenarioRun) rollingRestart(i int, st config.ScenarioStep) (bool, stri
 		if st.WaitCopies {
 			// Every stream has all its copies back before the next node stops
 			waited := time.Now()
-			round, ok, err := sr.waitRoundAfter(back, within, func(r healthRound) bool { return sr.healthy(r) && copiesComplete(r) })
+			round, ok, err := sr.waitRoundAfter(back, within, func(r healthRound) bool { return sr.healthy(r) && copiesCompleteFor(r, st.Copies) })
 			if err != nil {
 				return false, "", err
 			}
