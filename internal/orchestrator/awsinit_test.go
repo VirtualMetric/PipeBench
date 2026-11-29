@@ -67,6 +67,14 @@ func TestAKinesisAckGeneratorGetsTheAWSEnvironment(t *testing.T) {
 	if got := cloudEnvForMode("kinesis_ack", aws, minio, nil); got["AWS_REGION"] != "us-east-1" {
 		t.Fatalf("the kinesis_ack generator got %v, not the AWS emulator's environment", got)
 	}
+	// An s3_ack generator writes to a bucket of LocalStack or of MinIO, as the
+	// s3 mode does
+	if got := cloudEnvForMode("s3_ack", aws, minio, nil); got["AWS_REGION"] != "us-east-1" {
+		t.Fatalf("the s3_ack generator got %v, not the AWS emulator's environment", got)
+	}
+	if got := cloudEnvForMode("s3_ack", nil, minio, nil); got["AWS_REGION"] != "minio" {
+		t.Fatalf("the s3_ack generator got %v, not MinIO's environment", got)
+	}
 	if got := cloudEnvForMode("kafka_ack", aws, minio, nil); got != nil {
 		t.Fatalf("the kafka_ack generator got a cloud environment: %v", got)
 	}

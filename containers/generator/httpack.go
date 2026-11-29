@@ -344,6 +344,9 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 		}
 		kinesisUntoldResends.Store(0)
 	case "s3_ack":
+		if s3AckBucket() == "" {
+			return 0, 0, errors.New("s3_ack: GENERATOR_S3_BUCKET is required")
+		}
 		ac.targets = s3AckTargets(s3AckBucket())
 		s3UntoldResends.Store(0)
 	}

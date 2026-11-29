@@ -5,9 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +182,9 @@ func TestS3AckWritesEachBatchAsOneObject(t *testing.T) {
 	lines, tries := bucket.held(t)
 	var held int64
 	for _, key := range bucket.order {
+		if !bytes.HasSuffix(bucket.objects[key], []byte{'\n'}) {
+			t.Errorf("object %s does not end with a newline, so a reader that ends a line at one loses its last line", key)
+		}
 		n := int64(ackLines(bucket.objects[key]))
 		if n > 4 {
 			t.Errorf("object %s holds %d lines, more than a batch", key, n)
@@ -268,7 +276,133 @@ func TestS3AckCountsTheLinesItMayHaveWrittenTwiceUnderOneTry(t *testing.T) {
 	t.Setenv("GENERATOR_DRAIN_TIMEOUT", "5s")
 
 	_, res := runS3Ack(t, 40, 1, 64, 100*time.Millisecond)
-	if res.UntoldResends == 0 {
-		t.Fatal("the lines written twice under the last try mark were not counted")
+	if res.UntoldResends != 4 {
+		t.Fatalf("%d untold resends, want the 4 lines of the batch written twice under the last try mark", res.UntoldResends)
+	}
+}
+
+// s3ackEnv is the AWS environment of the generator in a case, for a test that
+// builds the real client.
+func s3ackEnv(t *testing.T) {
+	t.Helper()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+}
+
+// s3ackBody is a batch of two marked lines.
+var s3ackBody = []byte("CONN=0 SEQ=0 TS=1 TRY=1 xxxx\nCONN=0 SEQ=1 TS=1 TRY=1 xxxx")
+
+// The real client makes one attempt for each write, also when the environment
+// asks for more. The SDK's own retry would write the same key and the same bytes,
+// so the same TRY: the bucket would then notify a reader of one object several
+// times, and the receivers would count its lines as the subject's repeats. The
+// test is the audit's of #104.
+func TestS3AckMakesOneAttemptForEachWrite(t *testing.T) {
+	for _, env := range []map[string]string{{}, {"AWS_MAX_ATTEMPTS": "5"}, {"AWS_RETRY_MODE": "adaptive", "AWS_MAX_ATTEMPTS": "7"}} {
+		s3ackEnv(t)
+		for k, v := range env {
+			t.Setenv(k, v)
+		}
+		var requests atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			requests.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>`))
+		}))
+		client, err := newS3AckClient(config{Target: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = putObject(client, "in", "in/", s3ackBody, ackConfig{timeout: 5 * time.Second})
+		server.Close()
+		if err == nil {
+			t.Fatalf("env %v: a write that the bucket refused counted", env)
+		}
+		if requests.Load() != 1 {
+			t.Errorf("env %v: %d requests for one write, want 1", env, requests.Load())
+		}
+	}
+}
+
+// A write that the bucket does not answer ends at GENERATOR_HTTP_TIMEOUT, and does
+// not count, also when the bucket stores its object later. Without the time-out,
+// a write that hangs held its worker until the run's hard stop.
+func TestS3AckAWriteEndsAtItsTimeOut(t *testing.T) {
+	s3ackEnv(t)
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		requests.Add(1)
+		time.Sleep(800 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client, err := newS3AckClient(config{Target: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, err = putObject(client, "in", "in/", s3ackBody, ackConfig{timeout: 200 * time.Millisecond})
+	took := time.Since(start)
+	if err == nil {
+		t.Fatal("a write that timed out counted")
+	}
+	if took > 600*time.Millisecond {
+		t.Fatalf("the write took %s, past its time-out of 200ms", took)
+	}
+	time.Sleep(time.Second)
+	if requests.Load() != 1 {
+		t.Fatalf("%d requests for one write, want 1", requests.Load())
+	}
+}
+
+// The generator waits for the bucket's endpoint before it starts, as for the
+// other cloud modes.
+func TestS3AckWaitsForTheBucketsEndpoint(t *testing.T) {
+	target, ok := readinessTarget(config{Mode: "s3_ack", Target: "http://localstack:4566"})
+	if !ok || target != "localstack:4566" {
+		t.Fatalf("readinessTarget = %q, %v, want the endpoint localstack:4566", target, ok)
+	}
+}
+
+// A case must name the bucket, as for the s3 mode. A default bucket that the case
+// does not declare would make every write fail.
+func TestS3AckNeedsItsBucket(t *testing.T) {
+	bucket := &fakeBucket{}
+	useFakeBucket(t, bucket)
+	t.Setenv("GENERATOR_S3_BUCKET", "")
+	cfg := config{Mode: "s3_ack", Target: "http://localstack:4566", Rate: 10, Duration: 50 * time.Millisecond, LineSize: 64, Connections: 1}
+
+	_, _, err := runHTTPAck(cfg, &sendClock{})
+	if err == nil || !strings.Contains(err.Error(), "GENERATOR_S3_BUCKET") {
+		t.Fatalf("runHTTPAck without a bucket answered %v, want an error that names GENERATOR_S3_BUCKET", err)
+	}
+	if bucket.calls != 0 {
+		t.Fatalf("%d writes without a bucket", bucket.calls)
+	}
+}
+
+// The keys of a worker's objects sort in the order they were written, also past
+// SEQ 9, 99 and so on, so a reader that lists the bucket and goes on after the
+// last key it read misses none.
+func TestS3AckKeysSortInTheOrderTheyWereWritten(t *testing.T) {
+	bucket := &fakeBucket{}
+	useFakeBucket(t, bucket)
+	t.Setenv("GENERATOR_HTTP_BATCH", "1")
+	t.Setenv("GENERATOR_DRAIN_TIMEOUT", "5s")
+
+	runS3Ack(t, 400, 1, 64, 300*time.Millisecond)
+	if len(bucket.puts) < 20 {
+		t.Fatalf("%d writes, so the test shows nothing", len(bucket.puts))
+	}
+	sorted := slices.Clone(bucket.puts)
+	slices.Sort(sorted)
+	if !slices.Equal(sorted, bucket.puts) {
+		t.Fatalf("the keys do not sort in the order they were written: %v", bucket.puts[:20])
 	}
 }

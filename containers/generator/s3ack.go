@@ -13,8 +13,11 @@ package main
 // makes small objects, as CloudTrail writes.
 //
 // Each try of a batch is an object of its own, with a key of its own:
-// GENERATOR_S3_PREFIX, the CONN id, the first SEQ of the batch, its try and the
-// time of the try. A try that failed or timed out may still have written its
+// GENERATOR_S3_PREFIX, then the time of the try, the CONN id, the first SEQ of the
+// batch and its try. The time and the SEQ have a fixed width, so the keys sort in
+// the order they were written, and a reader that lists the bucket and goes on
+// after the last key it read misses none. Each object ends with a newline, so a
+// reader that ends a line only at a newline reads the last one too. A try that failed or timed out may still have written its
 // object, and the bucket then notifies a reader of both objects. The receivers
 // count the lines of the first one as resends, by their earlier try, not as
 // repeats. A try under the key of the one before would replace that object, and a
@@ -32,14 +35,17 @@ package main
 // and the harness fails a run that has any.
 //
 // GENERATOR_TARGET is the endpoint of the bucket's service, LocalStack's or
-// MinIO's in a case. GENERATOR_S3_BUCKET names the bucket. The region and the
-// credentials come from the AWS environment, as the s3 mode's do.
+// MinIO's in a case. GENERATOR_S3_BUCKET names the bucket, and must be set, as for
+// the s3 mode. The region and the credentials come from the AWS environment, as
+// the s3 mode's do.
 
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"regexp"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -65,9 +71,9 @@ func s3AckTargets(bucket string) []string {
 	return []string{"s3:" + bucket}
 }
 
-// s3AckBucket is the bucket that s3_ack writes its objects to, and s3AckPrefix the
-// start of their keys.
-func s3AckBucket() string { return getEnv("GENERATOR_S3_BUCKET", "bench") }
+// s3AckBucket is the bucket that s3_ack writes its objects to, or "" when the case
+// names none, and s3AckPrefix the start of their keys.
+func s3AckBucket() string { return os.Getenv("GENERATOR_S3_BUCKET") }
 func s3AckPrefix() string { return getEnv("GENERATOR_S3_PREFIX", "in/") }
 
 // newS3AckClient is the client of the bucket's service at cfg.Target. A test puts
@@ -109,14 +115,19 @@ func putObject(client s3Putter, bucket, prefix string, body []byte, ac ackConfig
 	if i := bytes.IndexByte(body, '\n'); i >= 0 {
 		first = body[:i]
 	}
-	conn, seq, try := "0", "0", "0"
+	conn, try := "0", "0"
+	var seq int64
 	if m := ackLinePosition.FindSubmatch(first); m != nil {
-		conn, seq = string(m[1]), string(m[2])
+		conn = string(m[1])
+		seq, _ = strconv.ParseInt(string(m[2]), 10, 64)
 	}
 	if m := ackLineTry.FindSubmatch(first); m != nil {
 		try = string(m[1])
 	}
-	key := fmt.Sprintf("%s%s/%s-%s-%d.log", prefix, conn, seq, try, time.Now().UnixNano())
+	key := fmt.Sprintf("%s%019d-%s-%012d-%s.log", prefix, time.Now().UnixNano(), conn, seq, try)
+	if len(body) > 0 && body[len(body)-1] != '\n' {
+		body = append(bytes.Clone(body), '\n')
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), ac.timeout)
 	defer cancel()
