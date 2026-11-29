@@ -127,12 +127,16 @@ func (s streamCopies) short(expected int) bool {
 // the leader is back: a second failure, which the copies don't cover. So:
 //   - a stream that wants no copy is short: the director reports 0 when it could not read the
 //     stream's settings;
-//   - in a stream of 2 copies, no copy may be offline or behind at all. While both are in the
-//     in-sync set, the leader commits only what both hold, so it never reports the other copy an
-//     operation or two behind;
-//   - in a stream of 3 copies or more, a copy may be up to copiesLagSlack operations behind, as the
-//     slowest copy often is under load, but not offline with no lag: such a copy is out of the
-//     in-sync set, or offline on a stream that takes no writes.
+//   - in a stream of 2 copies, a copy that the leader lists in offline_peers makes the stream
+//     short, whatever its lag. The leader lists a copy there when the copy is offline or not
+//     current, and a copy out of the in-sync set is not current;
+//   - in a stream of 3 copies or more, a listed copy makes the stream short only when the stream
+//     reports no lag (max_lag 0): such a copy is out of the in-sync set, or offline on a stream
+//     that takes no writes. A listed copy with lag is short only past copiesLagSlack operations,
+//     as short has it, since the slowest copy is often a few operations behind under load.
+//
+// The lag alone never makes a stream short: max_lag is the furthest copy's lag, and a copy that
+// the leader does not list counts as current however far behind max_lag says a copy is.
 func (s streamCopies) shortOfWanted() bool {
 	return s.short(s.Desired) || s.Desired == 0 || s.offlineOfWanted()
 }

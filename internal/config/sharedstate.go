@@ -351,7 +351,10 @@ type SharedStateConfig struct {
 	// MinCopies is the fewest current copies every stream must have, as its
 	// leader reports them on /health, at every read from the start of a
 	// scale_out_in to its end. A copy that is offline, or more than a few
-	// operations behind, does not count. 0: not judged.
+	// operations behind, does not count. A rolling action (rolling_kill,
+	// rolling_restart) reads it as the fewest copies a stream may want when
+	// it waits for the copies before it ends the next replica, as a
+	// wait_copies step with copies: wanted reads min_copies. 0: not judged.
 	MinCopies int `yaml:"min_copies"`
 	// ScaledOutCopies is how many current copies every stream must have
 	// once the standby replica of a scale_out_in has joined, within
@@ -367,6 +370,12 @@ type SharedStateConfig struct {
 	// objects that it keeps in memory pile up. Empty keeps the helpers' limit.
 	StoreCPULimit string `yaml:"store_cpu_limit"`
 	StoreMemLimit string `yaml:"store_mem_limit"`
+	// HelperMemLimit is the memory of every container beside the replicas, in
+	// place of a gigabyte: the generators, the receivers and the store
+	// emulator, unless store_mem_limit sets the store's own. A receiver keeps
+	// every line it gets, so a case that sends more lines than a gigabyte
+	// holds needs more. Empty keeps a gigabyte.
+	HelperMemLimit string `yaml:"helper_mem_limit"`
 	// NextOnReadyPort makes a rolling action (rolling_kill, rolling_restart)
 	// end the next replica as soon as the replica that replaced the last one
 	// answers 200 on /ready of this port, inside its container, as a
@@ -1068,10 +1077,14 @@ func (tc *TestCase) validateSharedState() error {
 	if s.MinCopies < 0 || s.ScaledOutCopies < 0 {
 		return fmt.Errorf("case %q: shared_state.min_copies and scaled_out_copies must not be negative", tc.Name)
 	}
-	if (s.MinCopies != 0 || s.ScaledOutCopies != 0) && s.Action != SharedStateActionScaleOutIn {
-		return fmt.Errorf("case %q: shared_state.min_copies and scaled_out_copies are only used by the scale_out_in action", tc.Name)
+	rolling := s.Action == SharedStateActionRollingKill || s.Action == SharedStateActionRollingRestart
+	if s.MinCopies != 0 && s.Action != SharedStateActionScaleOutIn && !rolling {
+		return fmt.Errorf("case %q: shared_state.min_copies is only used by the scale_out_in, rolling_kill and rolling_restart actions", tc.Name)
 	}
-	if (s.MinCopies != 0 || s.ScaledOutCopies != 0) && s.ModeOrDefault() != SharedStateModeStoreCluster {
+	if s.ScaledOutCopies != 0 && s.Action != SharedStateActionScaleOutIn {
+		return fmt.Errorf("case %q: shared_state.scaled_out_copies is only used by the scale_out_in action", tc.Name)
+	}
+	if (s.MinCopies != 0 || s.ScaledOutCopies != 0) && s.Action == SharedStateActionScaleOutIn && s.ModeOrDefault() != SharedStateModeStoreCluster {
 		return fmt.Errorf("case %q: shared_state.min_copies and scaled_out_copies read the copies a store cluster keeps on its replicas, so they need mode store_cluster", tc.Name)
 	}
 	if s.StoreDelayMs < 0 {
@@ -1134,6 +1147,9 @@ func (tc *TestCase) validateSharedState() error {
 	}
 	if s.StoreMemLimit != "" && !memLimitPattern.MatchString(s.StoreMemLimit) {
 		return fmt.Errorf("case %q: shared_state.store_mem_limit must be a size such as \"2g\" or \"512m\", got %q", tc.Name, s.StoreMemLimit)
+	}
+	if s.HelperMemLimit != "" && !memLimitPattern.MatchString(s.HelperMemLimit) {
+		return fmt.Errorf("case %q: shared_state.helper_mem_limit must be a size such as \"2g\" or \"512m\", got %q", tc.Name, s.HelperMemLimit)
 	}
 	if s.StateWriteIntervalSeconds != 0 && s.Action != SharedStateActionStoreCalls {
 		return fmt.Errorf("case %q: shared_state.state_write_interval_seconds is only judged by the store_calls action", tc.Name)

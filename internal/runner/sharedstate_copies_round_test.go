@@ -18,9 +18,10 @@ func healthOfStreams(node string, details ...string) []byte {
 // in which a running replica did not answer.
 func TestCopiesShort(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		round []copiesAnswer
-		want  []string
+		name      string
+		round     []copiesAnswer
+		minCopies int
+		want      []string
 	}{
 		{
 			name: "the leaders report their streams",
@@ -81,9 +82,43 @@ func TestCopiesShort(t *testing.T) {
 			want: []string{"subject-1 did not answer /health: timeout", "subject-2 did not answer /health: timeout"},
 		},
 		{
+			// the audit of virtualmetric-bench #136: the rolling action's wait had none of
+			// wait_copies' floor, so a stream that wants one copy passed
+			name: "a stream that wants fewer copies than min_copies",
+			round: []copiesAnswer{
+				{replica: "subject-1", member: "a", health: healthOfStreams("a",
+					`{"name":"S","leader":"a","desired_replicas":1,"actual_replicas":1}`,
+					`{"name":"T","leader":"a","desired_replicas":2,"actual_replicas":2}`)},
+			},
+			minCopies: 2,
+			want:      []string{"S wants 1 copies, fewer than min_copies 2"},
+		},
+		{
+			// nor did it read cluster.members_behind: a member that restarted on an
+			// empty disk can hold a copy that its leader already calls current
+			name: "a replica that says a member is behind",
+			round: []copiesAnswer{
+				{replica: "subject-1", member: "a", health: []byte(`{"node":"a","cluster":{"size":3,"members_behind":["b","c"]},` +
+					`"jetstream":{"streams":1,"stream_detail":[{"name":"T","leader":"a","desired_replicas":2,"actual_replicas":2}]}}`)},
+				{replica: "subject-2", member: "b", health: healthOfStreams("b",
+					`{"name":"T","leader":"a","desired_replicas":2,"actual_replicas":2}`)},
+			},
+			want: []string{"subject-1 says that these members are behind: b, c"},
+		},
+		{
 			name:  "no replica runs",
 			round: nil,
 			want:  []string{"no replica runs"},
+		},
+		{
+			// a floor needs streams to judge: before they exist, or in a mode whose replicas keep no
+			// copies, it would hold for nothing (the audit of PipeBench #105)
+			name: "a floor with no stream reported",
+			round: []copiesAnswer{
+				{replica: "subject-1", member: "a", health: []byte(`{"node":"a","cluster":{"size":3}}`)},
+			},
+			minCopies: 2,
+			want:      []string{"no replica reports a stream, so min_copies 2 has nothing to hold"},
 		},
 		{
 			// a director whose replicas keep no copies has nothing to wait for
@@ -95,7 +130,7 @@ func TestCopiesShort(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := copiesShort(c.round)
+			got := copiesShort(c.round, c.minCopies)
 			if strings.Join(got, "|") != strings.Join(c.want, "|") {
 				t.Fatalf("copiesShort = %q, want %q", got, c.want)
 			}

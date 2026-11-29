@@ -261,6 +261,10 @@ type ScenarioExpect struct {
 	// MinAcked is the fewest lines the generator must have had
 	// acknowledged, so a run that sent nothing cannot pass.
 	MinAcked int64 `yaml:"min_acked"`
+	// MinKillsWithCopyOut is the fewest kills with wait_copy_out that must
+	// have found a stream of the killed node with its other copies out of the
+	// in-sync set. A run that found that state fewer times did not test it.
+	MinKillsWithCopyOut int `yaml:"min_kills_with_copy_out"`
 	// MinReceived is the fewest distinct lines that must reach the receiver in
 	// a run without a generator, whose lines nobody acknowledges: those of an
 	// agent, for one. It needs correctness.validate_dedup, which counts them.
@@ -414,6 +418,24 @@ type ScenarioStep struct {
 
 	// Signal is the signal a kill sends (default SIGKILL).
 	Signal string `yaml:"signal"`
+	// WaitCopyOut makes a kill wait, for up to this long, until a stream that
+	// the node leads has its other copies out of the in-sync set, and kill at
+	// that moment, or at the end of the wait when that never happens. Only a
+	// copy that left the set during the wait counts: two rounds of reads in a
+	// row must find the stream with all the copies it wants current, and the
+	// next one find no current copy but the node's own, listed as offline. A
+	// round counts only while every member runs and is healthy, none says
+	// that a member is behind, and no step's fault is in force (a link, a
+	// disk, the witness, a proxy, a receiver), and one that does not count
+	// starts it all again. A copy that is still catching up after its member
+	// started again is a second failure, which the copies don't cover. Just
+	// before the kill, the node's /health is read once more, and the kill
+	// comes only if the stream is still out. So the kill finds this state
+	// under load alone, and is still one failure. The report counts the kills
+	// that found it (kills_with_copy_out), and expect.min_kills_with_copy_out
+	// fails a run that found it too few times, since such a run did not test
+	// it.
+	WaitCopyOut string `yaml:"wait_copy_out"`
 	// Grace is the stop timeout for stop and restart (default 30s).
 	Grace string `yaml:"grace"`
 	// Gap is the longest expect_delivery_continues allows between two
@@ -479,7 +501,12 @@ type ScenarioStep struct {
 	SentAfter string `yaml:"sent_after"`
 	// Min and Max bound an expect_arrived step's count. Min is also the
 	// fewest requests a receiver_refuse step's receiver must refuse while the
-	// refusal lasts, 1 when it is not set.
+	// refusal lasts, 1 when it is not set, and the fewest lines a
+	// count_pending step must find still on their way, counted after the
+	// drain, not judged when it is not set: lines sent before the mark that
+	// reached the receiver only after the step. They were on their way in the
+	// cluster or in the client. The count can't tell which node held them, or
+	// whether the client had them confirmed.
 	Min *int64 `yaml:"min"`
 	Max *int64 `yaml:"max"`
 	// CompareTo names another receiver for an expect_arrived step, and
@@ -546,9 +573,11 @@ type ScenarioStep struct {
 	// wants, for a cluster that keeps fewer copies than it has members, such as
 	// one of named nodes with vmmq.cluster.copies set. With members, no copy may
 	// be offline or more than a few operations behind. With wanted, the rule is
-	// stricter: a stream of 2 copies has no copy offline or behind at all, and
-	// a stream of more has no copy offline with no lag, which is a copy out of
-	// the in-sync set. No member may say that it is behind
+	// stricter: a stream of 2 copies has no copy that its leader lists as
+	// offline or not current, whatever its lag, and a stream of more has no
+	// such copy with no lag, which is a copy out of the in-sync set. A copy
+	// that the leader does not list counts as current, whatever the stream's
+	// max_lag. No member may say that it is behind
 	// (cluster.members_behind), and two rounds of reads in a row must find it
 	// all so. Either way the wait reads streams and KV buckets only: the
 	// director's health report does not list consumers, which keep copies of
@@ -981,6 +1010,8 @@ func (tc *TestCase) validateClusterScenario() error {
 	// paused says whether a pause_load step has paused the load at this
 	// point of the steps.
 	paused := false
+	// copyOutKills counts the kill steps with wait_copy_out.
+	copyOutKills := 0
 	for i, st := range sc.Steps {
 		where := fmt.Sprintf("case %q: cluster.scenario.steps[%d] (%s)", tc.Name, i, st.Do)
 		needsNode, known := scenarioActions[st.Do]
@@ -1068,6 +1099,17 @@ func (tc *TestCase) validateClusterScenario() error {
 		if err := checkStepFieldOwners(st); err != nil {
 			return fmt.Errorf("%s: %w", where, err)
 		}
+		if st.WaitCopyOut != "" {
+			if d, err := time.ParseDuration(st.WaitCopyOut); err != nil || d <= 0 {
+				return fmt.Errorf("%s: wait_copy_out must be a duration above 0, such as 60s, not %q", where, st.WaitCopyOut)
+			}
+			// SIGCONT wakes a node that SIGSTOP froze, and takes nothing out of
+			// service, so there is nothing for the wait to find
+			if st.Signal == "SIGCONT" {
+				return fmt.Errorf("%s: wait_copy_out waits to take a node out of service, and SIGCONT wakes one", where)
+			}
+			copyOutKills++
+		}
 		if linkSteps[st.Do] {
 			if err := validateLinkStep(st, maxNodes, names); err != nil {
 				return fmt.Errorf("%s: %w", where, err)
@@ -1115,6 +1157,9 @@ func (tc *TestCase) validateClusterScenario() error {
 			}
 			if st.Record == "" {
 				return fmt.Errorf("%s: needs record, the name the count is reported under", where)
+			}
+			if st.Min != nil && *st.Min < 0 {
+				return fmt.Errorf("%s: min must not be negative, not %d", where, *st.Min)
 			}
 		case "start":
 			switch st.Recover {
@@ -1202,6 +1247,9 @@ func (tc *TestCase) validateClusterScenario() error {
 				}
 			}
 		}
+	}
+	if least := sc.Expect.MinKillsWithCopyOut; least < 0 || least > copyOutKills {
+		return fmt.Errorf("case %q: expect.min_kills_with_copy_out is %d, and it must be from 0 to the %d kill steps with wait_copy_out", tc.Name, least, copyOutKills)
 	}
 	return nil
 }
@@ -1554,6 +1602,7 @@ var stepFieldOwners = []struct {
 	{"wait_copies", func(s ScenarioStep) bool { return s.WaitCopies }, map[string]bool{"rolling_restart": true}},
 	{"copies", func(s ScenarioStep) bool { return s.Copies != "" }, map[string]bool{"wait_copies": true, "rolling_restart": true}},
 	{"min_copies", func(s ScenarioStep) bool { return s.MinCopies != 0 }, map[string]bool{"wait_copies": true, "rolling_restart": true}},
+	{"wait_copy_out", func(s ScenarioStep) bool { return s.WaitCopyOut != "" }, map[string]bool{"kill": true}},
 	{"leave", func(s ScenarioStep) bool { return s.Leave != "" }, map[string]bool{"fill_disk": true}},
 	{"disk_bps", func(s ScenarioStep) bool { return s.DiskBPS != "" }, map[string]bool{"slow_disk": true}},
 	{"disk_iops", func(s ScenarioStep) bool { return s.DiskIOPS != 0 }, map[string]bool{"slow_disk": true}},
@@ -1561,7 +1610,7 @@ var stepFieldOwners = []struct {
 	{"receiver", func(s ScenarioStep) bool { return s.Receiver != "" }, map[string]bool{"receiver_pause": true, "receiver_unpause": true, "receiver_refuse": true, "expect_arrived": true}},
 	{"up_to", func(s ScenarioStep) bool { return s.UpTo != "" }, map[string]bool{"sleep": true}},
 	{"sent_after", func(s ScenarioStep) bool { return s.SentAfter != "" }, map[string]bool{"expect_arrived": true}},
-	{"min", func(s ScenarioStep) bool { return s.Min != nil }, map[string]bool{"expect_arrived": true, "receiver_refuse": true}},
+	{"min", func(s ScenarioStep) bool { return s.Min != nil }, map[string]bool{"expect_arrived": true, "receiver_refuse": true, "count_pending": true}},
 	{"max", func(s ScenarioStep) bool { return s.Max != nil }, map[string]bool{"expect_arrived": true}},
 	{"compare_to", func(s ScenarioStep) bool { return s.CompareTo != "" }, map[string]bool{"expect_arrived": true}},
 	{"min_share", func(s ScenarioStep) bool { return s.MinShare != nil }, map[string]bool{"expect_arrived": true}},
