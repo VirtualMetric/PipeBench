@@ -817,12 +817,12 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 		// Every stream has all its copies, as its leader reports them
 		within := st.DurationOr("within", 120*time.Second)
 		waited := time.Now()
-		round, ok, err := sr.waitRound(within, func(r healthRound) bool { return sr.healthy(r) && copiesComplete(r) })
+		round, ok, err := sr.waitCopies(st, sr.lastDisruption, within)
 		if err != nil {
 			return false, "", err
 		}
 		if !ok {
-			return false, fmt.Sprintf("the streams did not have all their copies within %s: %s", within, describeCopies(round)), nil
+			return false, fmt.Sprintf("the streams did not have all their copies within %s: %s", within, describeCopies(round, stepCopiesWant(st))), nil
 		}
 		ms := time.Since(waited).Milliseconds()
 		sr.record(st.Record, float64(ms))
@@ -1662,6 +1662,25 @@ func (sr *scenarioRun) clusterIPHolders(ip string) []int {
 	return holders
 }
 
+// stepCopiesWant is what a wait_copies step, or a rolling_restart with wait_copies, waits for.
+func stepCopiesWant(st config.ScenarioStep) copiesWant {
+	return copiesWant{copies: st.Copies, min: st.MinCopies}
+}
+
+// waitCopies waits for a round that began after since in which the cluster is healthy and every
+// stream has the copies that st asks for (copiesCompleteFor), for up to within. With copies:
+// wanted, two rounds in a row must find it so (twiceInARow). It returns the last round it read.
+// The wait reads streams and KV buckets only: the director's health report does not list
+// consumers, which keep copies of their own.
+func (sr *scenarioRun) waitCopies(st config.ScenarioStep, since time.Time, within time.Duration) (healthRound, bool, error) {
+	want := stepCopiesWant(st)
+	complete := func(r healthRound) bool { return sr.healthy(r) && copiesCompleteFor(r, want) }
+	if want.wanted() {
+		complete = twiceInARow(complete)
+	}
+	return sr.waitRoundAfter(since, within, complete)
+}
+
 // waitRound waits for a round that satisfies ok, reading the prober's
 // newest round twice a second. Only a round that began after the last
 // disruption counts.
@@ -1986,14 +2005,14 @@ func (sr *scenarioRun) rollingRestart(i int, st config.ScenarioStep) (bool, stri
 		if st.WaitCopies {
 			// Every stream has all its copies back before the next node stops
 			waited := time.Now()
-			round, ok, err := sr.waitRoundAfter(back, within, func(r healthRound) bool { return sr.healthy(r) && copiesComplete(r) })
+			round, ok, err := sr.waitCopies(st, back, within)
 			if err != nil {
 				return false, "", err
 			}
 			copiesMs := time.Since(waited).Milliseconds()
 			sr.record(fmt.Sprintf("%s_node%d_copies", defaultStr(st.Record, "rolling_restart"), n), float64(copiesMs))
 			if !ok {
-				return false, fmt.Sprintf("the streams did not have all their copies back within %s after node %d restarted: %s", within, n, describeCopies(round)), nil
+				return false, fmt.Sprintf("the streams did not have all their copies back within %s after node %d restarted: %s", within, n, describeCopies(round, stepCopiesWant(st))), nil
 			}
 			line += fmt.Sprintf(" (copies back %s later)", fmtMs(copiesMs))
 		}
