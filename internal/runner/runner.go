@@ -2273,6 +2273,31 @@ type midDeliveryFlow struct {
 	// action is the disruptive hook run once at mid-delivery. It owns any
 	// settle sleeps it needs.
 	action func(orch orchestrator.Orchestrator) error
+	// quietAfter is how long the subject can deliver nothing after the action,
+	// and still deliver the rest. The drain does not call the receiver stable
+	// before that much time has passed since the action. Zero for a flow whose
+	// subject delivers again as soon as it runs.
+	quietAfter time.Duration
+}
+
+// kafkaSessionTimeout is the session timeout of a Kafka consumer group's
+// members, as Kafka's clients set it by default (franz-go's included). No case
+// of this repository sets another. A member that is killed stays in the group
+// until its session runs out: only then does the group give its partitions to
+// the member that started in its place. So a subject that a case kills and
+// starts again delivers nothing for up to this long, and then the rest.
+const kafkaSessionTimeout = 45 * time.Second
+
+// sessionMargin is how much longer than kafkaSessionTimeout the drain of a
+// killed Kafka consumer waits: the rebalance, the first fetch and the delivery
+// after the session runs out take a few seconds more.
+const sessionMargin = 15 * time.Second
+
+// drainStable reports whether a mid-delivery drain may call the receiver stable:
+// its count was unchanged for six rounds in a row, and quietAfter has passed
+// since the action (sinceAction).
+func drainStable(stableRounds int, sinceAction, quietAfter time.Duration) bool {
+	return stableRounds >= 6 && sinceAction >= quietAfter
 }
 
 // runMidDeliveryAction is the shared driver behind the receiver-up mid-delivery
@@ -2413,6 +2438,8 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 	}
 
 	fired := false
+	// actedAt is when the action ran, which the drain waits quietAfter from
+	var actedAt time.Time
 	deadline := time.Now().Add(r.opts.Timeout)
 
 	if logAnchored {
@@ -2431,6 +2458,7 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 				if err := f.action(orch); err != nil {
 					return results.RunResult{}, err
 				}
+				actedAt = time.Now()
 				fired = true
 
 				break
@@ -2453,6 +2481,7 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 					if err := f.action(orch); err != nil {
 						return results.RunResult{}, err
 					}
+					actedAt = time.Now()
 					fired = true
 
 					break
@@ -2498,7 +2527,12 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 		expectedSent = n
 	}
 
-	// Drain until the receiver count stabilizes.
+	// Drain until the receiver count stabilizes. A subject that delivers
+	// nothing for a while after the action, as a killed Kafka consumer does
+	// until its session runs out (quietAfter), is not stable before then: six
+	// unchanged rounds of 5 s each, 30 s, ended this drain before a restarted
+	// consumer got its partition back, and counted the records it still had to
+	// deliver as lost.
 	drainTimeout := 3 * time.Minute
 	fmt.Printf("  draining (up to %s)…\n", drainTimeout)
 	var lastCount int64
@@ -2515,7 +2549,7 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 		fmt.Printf("    received: %s / %s\n", formatCount(rm.LinesReceived), formatCount(expectedSent))
 		if rm.LinesReceived == lastCount && rm.LinesReceived > 0 {
 			stableRounds++
-			if stableRounds >= 6 {
+			if drainStable(stableRounds, time.Since(actedAt), f.quietAfter) {
 				fmt.Println("    receiver stable — drained")
 				break
 			}
@@ -2674,11 +2708,18 @@ func rotateAndReload(orch orchestrator.Orchestrator, service string, rotate func
 // offset-committed are re-consumed on restart. Verdict: no loss; duplicates are
 // reported, not failed.
 func (r *Runner) runKafkaInflightCrash(tc *config.TestCase, subject config.Subject) (results.RunResult, error) {
-	return r.runMidDeliveryAction(tc, subject, midDeliveryFlow{
+	return r.runMidDeliveryAction(tc, subject, r.kafkaInflightCrashFlow())
+}
+
+// kafkaInflightCrashFlow is the flow of runKafkaInflightCrash.
+func (r *Runner) kafkaInflightCrashFlow() midDeliveryFlow {
+	return midDeliveryFlow{
 		verdictLabel:  "kafka in-flight crash correctness",
 		actionLog:     "SIGKILL subject (no graceful shutdown), then restart",
 		overDelivNote: "expected for a mid-delivery crash",
 		totalLinesErr: "kafka_inflight_crash requires generator.total_lines > 0",
+		// The killed member's session holds the partition until it runs out
+		quietAfter: kafkaSessionTimeout + sessionMargin,
 		action: func(orch orchestrator.Orchestrator) error {
 			if err := orch.KillServices("subject"); err != nil {
 				return fmt.Errorf("killing subject: %w", err)
@@ -2694,7 +2735,7 @@ func (r *Runner) runKafkaInflightCrash(tc *config.TestCase, subject config.Subje
 			}
 			return nil
 		},
-	})
+	}
 }
 
 // runInflightCrashCorrectness SIGKILLs the subject WHILE it is actively
