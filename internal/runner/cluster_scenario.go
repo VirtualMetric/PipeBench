@@ -236,7 +236,7 @@ type generatorAck struct {
 		} `json:"ack_latency_ms"`
 		AckLatencyMaxPerSec []int64 `json:"ack_latency_max_ms_per_second"`
 		// UntoldResends is the lines that the generator may have put twice
-		// under one try mark, once its marks stopped at 63 (kinesis_ack)
+		// under one try mark, once its marks stopped at 63 (kinesis_ack, s3_ack)
 		UntoldResends int64 `json:"untold_resends"`
 	} `json:"ack"`
 }

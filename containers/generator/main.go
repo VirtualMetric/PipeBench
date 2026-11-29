@@ -177,13 +177,15 @@ func main() {
 		linesSent, bytesSent, err = runFile(cfg, &clock)
 	case "http":
 		linesSent, bytesSent, err = runHTTP(cfg, &clock)
-	case "http_ack", "kafka_ack", "kinesis_ack":
+	case "http_ack", "kafka_ack", "kinesis_ack", "s3_ack":
 		// At-least-once HTTP with failover across a list of targets: a line
 		// counts as sent only once a post that carried it was answered 2xx.
 		// kafka_ack produces the same lines to a Kafka topic instead, and a
 		// line counts once the broker acknowledged it (kafkaack.go).
 		// kinesis_ack puts them into a Kinesis stream, and a line counts once
-		// the stream took it (kinesisack.go).
+		// the stream took it (kinesisack.go). s3_ack writes each batch as an
+		// object of an S3 bucket, and a line counts once the bucket took its
+		// object (s3ack.go).
 		linesSent, bytesSent, err = runHTTPAck(cfg, &clock)
 	case "udp":
 		// Plain newline-terminated UDP datagrams. One line per datagram.
@@ -294,7 +296,7 @@ func readinessTarget(cfg config) (string, bool) {
 			return "", false
 		}
 		return readinessTarget(config{Mode: "http", Target: targets[0]})
-	case "http", "s3", "azure_blob", "kinesis_ack":
+	case "http", "s3", "azure_blob", "kinesis_ack", "s3_ack":
 		// Cloud modes carry the emulator endpoint URL in Target — TCP-dial
 		// its host:port, same as http.
 		u, err := url.Parse(cfg.Target)
