@@ -661,6 +661,17 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 	if err := kafka.Validate(); err != nil {
 		t.Fatalf("Validate with the kafka_ack generator: %v", err)
 	}
+	// So does one whose subject reads a Kinesis stream, which needs the emulator
+	kinesis := marked(int64p(0), "true")
+	kinesis.Generator.Mode = "kinesis_ack"
+	kinesis.AWS = &AWSConfig{Streams: []AWSStream{{Name: "bench", Shards: 2}}}
+	if err := kinesis.Validate(); err != nil {
+		t.Fatalf("Validate with the kinesis_ack generator: %v", err)
+	}
+	kinesis.AWS = nil
+	if err := kinesis.Validate(); err == nil || !strings.Contains(err.Error(), "requires an `aws:` block") {
+		t.Fatalf("Validate took the kinesis_ack generator without an `aws:` block: %v", err)
+	}
 	other := marked(int64p(0), "true")
 	other.Generator.Mode = "kafka"
 	if err := other.Validate(); err == nil {
@@ -670,8 +681,8 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 		tc   *TestCase
 		want string
 	}{
-		"max_repeats without marks":  {marked(int64p(0), ""), "needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES"},
-		"max_repeats with marks off": {marked(int64p(0), "false"), "needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES"},
+		"max_repeats without marks":  {marked(int64p(0), ""), "needs the http_ack, kafka_ack or kinesis_ack generator with GENERATOR_MARK_TRIES"},
+		"max_repeats with marks off": {marked(int64p(0), "false"), "needs the http_ack, kafka_ack or kinesis_ack generator with GENERATOR_MARK_TRIES"},
 		"a max_repeats less than 0":  {marked(int64p(-1), "true"), "max_repeats must be 0 or more"},
 	}
 	for name, c := range cases {

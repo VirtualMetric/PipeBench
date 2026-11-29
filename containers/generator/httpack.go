@@ -325,8 +325,11 @@ func buildAckLine(buf *bytes.Buffer, conn int, seq, tsNs int64, size int, pad st
 
 func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 	ac := loadAckConfig(cfg)
-	if cfg.Mode == "kafka_ack" {
+	switch cfg.Mode {
+	case "kafka_ack":
 		ac.targets = kafkaAckTargets(cfg)
+	case "kinesis_ack":
+		ac.targets = kinesisAckTargets(kinesisStream())
 	}
 	if len(ac.targets) == 0 {
 		return 0, 0, errors.New("http_ack: GENERATOR_TARGET names no target")
@@ -380,12 +383,19 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 	for w := range slots {
 		slots[w] = newAckSlot(cfg.ConnOffset+w, ac)
 	}
-	if cfg.Mode == "kafka_ack" {
+	switch cfg.Mode {
+	case "kafka_ack":
 		closeClients, err := produceToKafka(cfg, ac, slots)
 		if err != nil {
 			return 0, 0, err
 		}
 		defer closeClients()
+	case "kinesis_ack":
+		client, err := newKinesisClient(cfg)
+		if err != nil {
+			return 0, 0, fmt.Errorf("kinesis_ack: %w", err)
+		}
+		putToKinesis(client, kinesisStream(), ac, slots)
 	}
 	defer func() {
 		for _, slot := range slots {
@@ -463,8 +473,9 @@ type ackSlot struct {
 	last   int
 	client *http.Client
 	buf    bytes.Buffer
-	// post sends one batch to a target, and answers its status: an HTTP post, or
-	// for kafka_ack a produce to the topic (kafkaack.go)
+	// post sends one batch to a target, and answers its status: an HTTP post, for
+	// kafka_ack a produce to the topic (kafkaack.go), and for kinesis_ack a put
+	// into the stream (kinesisack.go)
 	post func(target, contentType string, body []byte) (int, error)
 }
 
