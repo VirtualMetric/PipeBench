@@ -1095,3 +1095,55 @@ func TestComposeScalesLocalStackHealthRetries(t *testing.T) {
 	// 40 base + ceil(90/3)=30 for the sleep + 10 slack.
 	mustContain(t, delayed, "retries: 80\n")
 }
+
+// TestComposeRendersLocalStackKinesisEngine verifies that aws.kinesis_engine
+// reaches LocalStack as KINESIS_MOCK_PROVIDER_ENGINE, with 40 more healthcheck
+// retries for the JVM build's download, and that a case without it renders as
+// before: no engine line and the base budget.
+func TestComposeRendersLocalStackKinesisEngine(t *testing.T) {
+	render := func(t *testing.T, engine string) string {
+		t.Helper()
+		tc := &config.TestCase{
+			Name:     "kinesis-engine",
+			Type:     "correctness",
+			Duration: "10s",
+			Warmup:   "5s",
+			AWS:      &config.AWSConfig{Streams: []config.AWSStream{{Name: "in", Shards: 3}}, KinesisEngine: engine},
+			Receiver: config.ReceiverConfig{Mode: "tcp", Listen: ":9001"},
+		}
+		if err := tc.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		subj := config.Subject{Name: "vmetric", Image: "vmetric/director", Version: "2.0.3", ConfigPath: "/config.yml"}
+		tmp := t.TempDir()
+		composePath := filepath.Join(tmp, "compose.yaml")
+		cfg := RunConfig{
+			TestCase: tc, Subject: subj, ConfigName: "default", ConfigSrcPath: composePath, TmpDir: tmp,
+			GeneratorImage: "img-gen", ReceiverImage: "img-recv", CollectorImage: "img-coll", ReceiverHostPort: 19001,
+		}
+		if err := writeCompose(composePath, cfg); err != nil {
+			t.Fatalf("writeCompose: %v", err)
+		}
+		data, err := os.ReadFile(composePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed map[string]any
+		if err := yaml.Unmarshal(data, &parsed); err != nil {
+			t.Fatalf("rendered compose is not valid YAML: %v\n%s", err, data)
+		}
+		return string(data)
+	}
+
+	scala := render(t, "scala")
+	mustContain(t, scala, `      KINESIS_MOCK_PROVIDER_ENGINE: "scala"`+"\n")
+	mustContain(t, scala, "retries: 80\n")
+
+	node := render(t, "node")
+	mustContain(t, node, `      KINESIS_MOCK_PROVIDER_ENGINE: "node"`+"\n")
+	mustContain(t, node, "retries: 40\n")
+
+	plain := render(t, "")
+	mustNotContain(t, plain, "KINESIS_MOCK_PROVIDER_ENGINE")
+	mustContain(t, plain, "retries: 40\n")
+}

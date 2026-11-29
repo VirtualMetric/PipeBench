@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -58,6 +59,16 @@ type AWSConfig struct {
 	// Services overrides the LocalStack SERVICES env. Default: derived from
 	// the resources declared below.
 	Services []string `yaml:"services"`
+	// KinesisEngine picks the build of kinesis-mock that emulates Kinesis:
+	// "node", LocalStack's default, or "scala", the JVM build. Empty leaves
+	// LocalStack's default, so a case that does not set it runs as before. The
+	// Node.js build stops answering about a minute and a half into a case that
+	// reads a stream while it is written, even at two puts a second, so such a
+	// case sets "scala". LocalStack downloads a JVM and the jar when the
+	// emulator starts, so the healthcheck allows longer for it. LocalStack
+	// images from 2026.9 on have another Kinesis engine and ignore the
+	// setting; the default image is older.
+	KinesisEngine string `yaml:"kinesis_engine"`
 
 	// Buckets are S3 buckets created at init.
 	Buckets []string `yaml:"buckets"`
@@ -499,6 +510,15 @@ func (tc *TestCase) validateAWS() error {
 		if err := validateCloudName(tc.Name, "aws service", svc); err != nil {
 			return err
 		}
+	}
+	switch tc.AWS.KinesisEngine {
+	case "":
+	case "node", "scala":
+		if !slices.Contains(strings.Split(tc.AWS.ServicesOrDefault(), ","), "kinesis") {
+			return fmt.Errorf("case %q: aws kinesis_engine %q is set, but the case runs no Kinesis: declare a stream, or kinesis in services", tc.Name, tc.AWS.KinesisEngine)
+		}
+	default:
+		return fmt.Errorf("case %q: aws kinesis_engine must be \"node\" or \"scala\", got %q", tc.Name, tc.AWS.KinesisEngine)
 	}
 	for _, so := range tc.AWS.SeedObjects {
 		if _, ok := buckets[so.Bucket]; !ok {

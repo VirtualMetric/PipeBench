@@ -348,3 +348,43 @@ func TestAzureConnectionString(t *testing.T) {
 		}
 	}
 }
+
+// aws.kinesis_engine takes LocalStack's two builds of kinesis-mock, and only on
+// a case that runs Kinesis.
+func TestValidateAWSKinesisEngine(t *testing.T) {
+	stream := []AWSStream{{Name: "in", Shards: 1}}
+	tests := []struct {
+		name    string
+		aws     AWSConfig
+		wantErr string
+	}{
+		{name: "unset", aws: AWSConfig{Streams: stream}},
+		{name: "scala", aws: AWSConfig{Streams: stream, KinesisEngine: "scala"}},
+		{name: "node", aws: AWSConfig{Streams: stream, KinesisEngine: "node"}},
+		{name: "kinesis named in services", aws: AWSConfig{Services: []string{"kinesis"}, KinesisEngine: "scala"}},
+		{name: "another engine", aws: AWSConfig{Streams: stream, KinesisEngine: "java"}, wantErr: `kinesis_engine must be "node" or "scala"`},
+		{name: "a case without Kinesis", aws: AWSConfig{Buckets: []string{"out"}, KinesisEngine: "scala"}, wantErr: "runs no Kinesis"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			aws := tt.aws
+			tc := &TestCase{
+				Name:     "kinesis-engine",
+				Type:     "correctness",
+				Duration: "10s",
+				AWS:      &aws,
+				Receiver: ReceiverConfig{Mode: "tcp", Listen: ":9001"},
+			}
+			err := tc.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}

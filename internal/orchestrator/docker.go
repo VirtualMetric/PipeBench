@@ -1336,6 +1336,11 @@ services:
       # which is not a resolvable alias here).
       LOCALSTACK_HOST: "localstack:4566"
       SQS_ENDPOINT_STRATEGY: "path"
+{{- if .AWSKinesisEngine }}
+      # The case's aws.kinesis_engine: which build of kinesis-mock emulates
+      # Kinesis (KinesisEngine in internal/config/cloud.go)
+      KINESIS_MOCK_PROVIDER_ENGINE: "{{ .AWSKinesisEngine }}"
+{{- end }}
     volumes:
       - "{{ .AWSInitHost }}:/etc/localstack/init/ready.d/init-bench.sh:ro"
     healthcheck:
@@ -2372,6 +2377,9 @@ type composeVars struct {
 	AWSServices string
 	AWSRegion   string
 	AWSInitHost string
+	// AWSKinesisEngine is the case's aws.kinesis_engine, empty for LocalStack's
+	// default.
+	AWSKinesisEngine string
 	// AWSHealthRetries is the LocalStack healthcheck retry count: the base
 	// budget plus one retry per healthcheck interval of seed_objects delay,
 	// so a delayed seed group cannot trip the "unhealthy" gate.
@@ -3129,12 +3137,13 @@ func writeComposeAt(path string, cfg RunConfig, t0 time.Time) error {
 		vars.AWSImage = tc.AWS.ImageOrDefault()
 		vars.AWSServices = tc.AWS.ServicesOrDefault()
 		vars.AWSRegion = tc.AWS.RegionOrDefault()
+		vars.AWSKinesisEngine = tc.AWS.KinesisEngine
 		initPath := filepath.Join(cfg.TmpDir, "aws-init.sh")
 		if err := writeAWSInit(initPath, tc.AWS, t0); err != nil {
 			return err
 		}
 		vars.AWSInitHost = filepath.ToSlash(initPath)
-		vars.AWSHealthRetries = localStackHealthRetries(tc.AWS.TotalSeedDelaySeconds())
+		vars.AWSHealthRetries = localStackHealthRetries(tc.AWS.TotalSeedDelaySeconds(), tc.AWS.KinesisEngine)
 	}
 	if tc.UsesAzure() {
 		vars.AzureEnabled = true
@@ -3360,12 +3369,19 @@ func applyVersionIfUntagged(image, version string) string {
 // localStackHealthRetries sizes the LocalStack healthcheck retry count (3s
 // interval) so the init hook's seed delays fit inside the budget: 40 base
 // retries plus one per 3s of delay plus 10 slack for the uploads themselves.
-func localStackHealthRetries(seedDelaySeconds int) int {
-	const base, intervalSec, slack = 40, 3, 10
-	if seedDelaySeconds <= 0 {
-		return base
+// The JVM build of kinesis-mock (kinesis_engine "scala") gets 40 more, 2
+// minutes, because LocalStack downloads a JVM and the jar before the
+// emulator starts.
+func localStackHealthRetries(seedDelaySeconds int, kinesisEngine string) int {
+	const base, intervalSec, slack, jvm = 40, 3, 10, 40
+	retries := base
+	if kinesisEngine == "scala" {
+		retries += jvm
 	}
-	return base + (seedDelaySeconds+intervalSec-1)/intervalSec + slack
+	if seedDelaySeconds <= 0 {
+		return retries
+	}
+	return retries + (seedDelaySeconds+intervalSec-1)/intervalSec + slack
 }
 
 // parseByteSize converts a human byte-size string ("64m", "1g", "512kb",
