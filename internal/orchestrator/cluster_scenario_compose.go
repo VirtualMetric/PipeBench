@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -208,6 +209,71 @@ func limitHelperServices(composeYAML []byte, cpu, mem string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// storeServices are the store emulators that keep the shared state of a
+// shared-state case: Azurite and MinIO.
+var storeServices = []string{"azurite", "minio"}
+
+// limitStoreServices gives the services named in names the CPU and memory
+// limits cpu and mem, in place of any limits the template gave them. An empty
+// value sets no limit of that kind. A service that the compose file does not
+// have is skipped.
+func limitStoreServices(composeYAML []byte, names []string, cpu, mem string) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(composeYAML, &doc); err != nil {
+		return nil, fmt.Errorf("parsing rendered compose file: %w", err)
+	}
+	if len(doc.Content) == 0 {
+		return composeYAML, nil
+	}
+	services := mappingValue(doc.Content[0], "services")
+	if services == nil || services.Kind != yaml.MappingNode {
+		return composeYAML, nil
+	}
+	for i := 0; i+1 < len(services.Content); i += 2 {
+		svc := services.Content[i+1]
+		if svc.Kind != yaml.MappingNode || !slices.Contains(names, services.Content[i].Value) {
+			continue
+		}
+		// The template's limits sit under deploy, which holds nothing else
+		// for these services, and Compose refuses deploy limits beside cpus
+		for _, key := range []string{"deploy", "cpus", "mem_limit"} {
+			deleteMappingKey(svc, key)
+		}
+		if cpu != "" {
+			svc.Content = append(svc.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "cpus"},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: cpu, Style: yaml.DoubleQuotedStyle},
+			)
+		}
+		if mem != "" {
+			svc.Content = append(svc.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "mem_limit"},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: mem, Style: yaml.DoubleQuotedStyle},
+			)
+		}
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// deleteMappingKey removes key and its value from the mapping m.
+func deleteMappingKey(m *yaml.Node, key string) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			return
+		}
+	}
 }
 
 func mappingValue(m *yaml.Node, key string) *yaml.Node {

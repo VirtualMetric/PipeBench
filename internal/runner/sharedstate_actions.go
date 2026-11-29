@@ -1929,7 +1929,89 @@ func (run *ssRun) rollingReplace(how string) {
 	if !inTurn(order, func(n int) bool { return run.replaceOneInTurn(n, how, exits) }) {
 		return
 	}
+	if run.ss.NextOnReadyPort > 0 && !run.settleAfterLast() {
+		return
+	}
 	run.checkHealthAll("after")
+}
+
+// replaceUntilReady replaces replica n with a new container and waits only
+// until the new one answers 200 on /ready of next_on_ready_port, as a platform's
+// rolling update waits for its readiness probe before it ends the next replica.
+// It waits neither for the set to settle nor for the streams' copies: whether
+// the director says it is ready too early is what such a case tests. issued is
+// when the replica's end began, and ended says how it ended.
+func (run *ssRun) replaceUntilReady(n int, issued time.Time, ended string) bool {
+	rep := run.replica(n)
+	fmt.Printf("  replacing %s with a new container…\n", rep.Service)
+	started := time.Now()
+	if err := run.orch.RecreateServices(rep.Service); err != nil {
+		run.fail("replacing %s: %v", rep.Service, err)
+		return false
+	}
+	run.markStarted(n)
+	since := containerStartedAt(rep.Container, started)
+	at, ok := waitProbeReady(run.r.ctx, rep.Container, run.ss.NextOnReadyPort, earliest(time.Now().Add(run.replicaWarmup()), run.deadline))
+	if !ok {
+		run.fail("%s did not answer ready on port %d after it was replaced", rep.Service, run.ss.NextOnReadyPort)
+		return false
+	}
+	fmt.Printf("    %s answered ready %.1fs after its start, %.1fs after it %s\n", rep.Service, at.Sub(since).Seconds(), at.Sub(issued).Seconds(), ended)
+	times, _ := run.measures["ready_seconds_by_replica"].(map[string]float64)
+	if times == nil {
+		times = map[string]float64{}
+		run.measures["ready_seconds_by_replica"] = times
+	}
+	times[rep.Service] = at.Sub(since).Seconds()
+	run.countConfirmedAtRejoin(n, at)
+	return true
+}
+
+// settleAfterLast waits, after the last replacement of a rolling action that
+// went on at each replica's readiness (next_on_ready_port), until every replica
+// has rejoined, the set has settled and every stream's copies are current, and
+// keeps how long that took. A director that answered ready too early pays for
+// it here: a stream whose only current copy a replacement ended waits for a
+// copy that was not current.
+func (run *ssRun) settleAfterLast() bool {
+	start := time.Now()
+	deadline := earliest(start.Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline)
+	for _, rep := range run.replicas {
+		if !run.running[rep.N] {
+			continue
+		}
+		since := containerStartedAt(rep.Container, run.started)
+		if _, ok := run.waitReady(rep.N, since, deadline); !ok {
+			run.fail("after the rolling action, %s did not rejoin within %ds: %s", rep.Service, run.ss.SettleOrDefault(), run.readiness(rep.N, since))
+			return false
+		}
+	}
+	if !run.checkSettled("after the last replacement", deadline) {
+		return false
+	}
+	if _, short := run.waitCopiesCurrent(deadline); len(short) > 0 {
+		run.fail("after the rolling action, the streams' copies were not current within %ds: %s", run.ss.SettleOrDefault(), strings.Join(short, "; "))
+		return false
+	}
+	secs := time.Since(start).Seconds()
+	run.measures["settled_after_last_seconds"] = secs
+	fmt.Printf("    every replica rejoined, the set settled and every stream's copies were current %.1fs after the last replacement was ready\n", secs)
+	return true
+}
+
+// waitProbeReady asks container for /ready on port, inside the container, until
+// it answers 200 or deadline passes, and returns when it first did.
+func waitProbeReady(ctx context.Context, container string, port int, deadline time.Time) (time.Time, bool) {
+	url := fmt.Sprintf("http://127.0.0.1:%d/ready", port)
+	for {
+		// wget exits 0 only on a 2xx
+		if exec.Command("docker", "exec", container, "wget", "-qO-", "-T", "2", url).Run() == nil {
+			return time.Now(), true
+		}
+		if time.Now().After(deadline) || sleepCtx(ctx, 250*time.Millisecond) != nil {
+			return time.Time{}, false
+		}
+	}
 }
 
 // followersFirst returns the running replicas in the order a rolling action
@@ -1987,6 +2069,9 @@ func (run *ssRun) replaceOneInTurn(n int, how string, exits map[string]float64) 
 	if !run.endReplica(n, containerFinishedAt(rep.Container, time.Now()), action, how == "stop") {
 		return false
 	}
+	if run.ss.NextOnReadyPort > 0 {
+		return run.replaceUntilReady(n, issued, ended)
+	}
 	if !run.replaceAll([]int{n}) {
 		return false
 	}
@@ -2001,7 +2086,29 @@ func (run *ssRun) replaceOneInTurn(n int, how string, exits map[string]float64) 
 		}
 		times[rep.Service] = secs
 	}
-	return settled
+	if !settled {
+		return false
+	}
+	// Settled also means that every stream has its copies again. The replica
+	// that replaced the ended one gets new copies of the streams, and until
+	// they are current, a stream's only current copy can be on the replica
+	// that the next step ends. That stream then has no leader until a copy
+	// that was not current takes it over: a second failure, not the one the
+	// action tests. The wait has a settle_seconds of its own.
+	waited, short := run.waitCopiesCurrent(earliest(time.Now().Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline))
+	if len(short) > 0 {
+		run.fail("after %s %s: the streams' copies were not current within %ds: %s", verb, rep.Service, run.ss.SettleOrDefault(), strings.Join(short, "; "))
+		return false
+	}
+	secs := time.Since(issued).Seconds()
+	fmt.Printf("    every stream's copies were current %.1fs after %s %s, %.1fs after the set settled\n", secs, rep.Service, ended, waited.Seconds())
+	times, _ := run.measures["rolling_copies_current_seconds"].(map[string]float64)
+	if times == nil {
+		times = map[string]float64{}
+		run.measures["rolling_copies_current_seconds"] = times
+	}
+	times[rep.Service] = secs
+	return true
 }
 
 // checkLogOnce fails the case for a replica that did not log a line of

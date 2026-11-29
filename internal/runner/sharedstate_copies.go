@@ -190,6 +190,36 @@ func (run *ssRun) waitStreamCopies(want int, deadline time.Time) []string {
 	}
 }
 
+// waitCopiesCurrent waits until every stream that a running replica leads has
+// every copy that its leader wants, and none of them offline or more than
+// copiesLagSlack operations behind, as the leader reports it on /health. It
+// returns how long it waited, and the streams that were short at the last
+// look, empty when none was. A director that reports no stream, as one whose
+// replicas keep no copies, has nothing to wait for.
+func (run *ssRun) waitCopiesCurrent(deadline time.Time) (time.Duration, []string) {
+	start := time.Now()
+	for {
+		short := copiesNotCurrent(run.streamCopiesNow())
+		if len(short) == 0 || time.Now().After(deadline) || sleepCtx(run.r.ctx, time.Second) != nil {
+			return time.Since(start), short
+		}
+	}
+}
+
+// copiesNotCurrent describes the streams of copies that lack a copy that their
+// leader wants, or have one offline or more than copiesLagSlack operations
+// behind, sorted.
+func copiesNotCurrent(copies map[string]streamCopies) []string {
+	var out []string
+	for name, s := range copies {
+		if s.short(s.Desired) {
+			out = append(out, fmt.Sprintf("%s has %d current copies of %d", name, currentCopies(s), s.Desired))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // shortOfCopies describes the streams of copies that have fewer than want
 // current copies, sorted.
 func shortOfCopies(copies map[string]streamCopies, want int) []string {

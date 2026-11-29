@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -3275,6 +3276,16 @@ func writeComposeAt(path string, cfg RunConfig, t0 time.Time) error {
 	if tc.Cluster != nil && tc.Cluster.Scenario != nil {
 		cpu, mem := tc.Cluster.Scenario.HelperLimits()
 		if out, err = limitHelperServices(out, cpu, mem); err != nil {
+			return err
+		}
+	}
+	// A shared-state case may give its store emulator limits of its own
+	// (shared_state.store_cpu_limit, store_mem_limit). They replace the
+	// helpers' limits on Azurite and MinIO, which limitHelperServices then
+	// leaves alone.
+	if tc.IsDirectorSharedStateType() && tc.SharedState != nil && (tc.SharedState.StoreCPULimit != "" || tc.SharedState.StoreMemLimit != "") {
+		cpu, mem := cmp.Or(tc.SharedState.StoreCPULimit, cfg.HelperCPULimit), cmp.Or(tc.SharedState.StoreMemLimit, cfg.HelperMemLimit)
+		if out, err = limitStoreServices(out, storeServices, cpu, mem); err != nil {
 			return err
 		}
 	}
