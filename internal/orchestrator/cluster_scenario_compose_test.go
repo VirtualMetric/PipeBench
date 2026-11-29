@@ -594,3 +594,42 @@ func TestLimitHelperServicesLeavesThePipelineBrokerItsMemory(t *testing.T) {
 		t.Fatalf("a helper must stay capped: %v", doc.Services["receiver"])
 	}
 }
+
+// TestLimitStoreServicesReplacesTheHelpersLimits: a shared-state case's
+// store_cpu_limit gives Azurite and MinIO limits of their own, in place of the
+// deploy limits that the template gave Azurite, and the helpers' limits that
+// limitHelperServices adds afterwards leave them alone (VM-9219).
+func TestLimitStoreServicesReplacesTheHelpersLimits(t *testing.T) {
+	in := []byte("services:\n" +
+		"  azurite:\n    image: a\n    deploy:\n      resources:\n        limits:\n          cpus: \"1\"\n          memory: \"1g\"\n" +
+		"  minio:\n    image: m\n" +
+		"  receiver:\n    image: b\n" +
+		"  subject-1:\n    image: d\n")
+	out, err := limitStoreServices(in, storeServices, "2", "2g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = limitHelperServices(out, "1", "1g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]map[string]map[string]any
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"azurite", "minio"} {
+		svc := doc["services"][name]
+		if svc["cpus"] != "2" || svc["mem_limit"] != "2g" {
+			t.Errorf("%s has cpus %v and mem_limit %v, want 2 and 2g", name, svc["cpus"], svc["mem_limit"])
+		}
+		if _, has := svc["deploy"]; has {
+			t.Errorf("%s keeps a deploy block beside its own limits, which Compose refuses: %v", name, svc["deploy"])
+		}
+	}
+	if r := doc["services"]["receiver"]; r["cpus"] != "1" || r["mem_limit"] != "1g" {
+		t.Errorf("the receiver must keep the helpers' limits: %v", r)
+	}
+	if doc["services"]["subject-1"]["cpus"] != nil {
+		t.Errorf("a director node must keep its own limits: %v", doc["services"]["subject-1"])
+	}
+}

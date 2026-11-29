@@ -232,6 +232,10 @@ type ssRun struct {
 	// after a pause_store outage, by stream name and then replica. Only
 	// streams that set min_each_after_outage are counted.
 	confirmedAtResume map[string]map[int]int64
+
+	// steps are the steps of a rolling action that reach Docker and the
+	// replicas' logs (rollingSteps)
+	steps rollingSteps
 }
 
 func newSSRun(r *Runner, tc *config.TestCase, subject config.Subject, orch *orchestrator.ComposeRunner) *ssRun {
@@ -249,6 +253,7 @@ func newSSRun(r *Runner, tc *config.TestCase, subject config.Subject, orch *orch
 		confirmedAtRejoin: map[string]map[int]int64{},
 		confirmedAtResume: map[string]map[int]int64{},
 	}
+	run.steps = dockerSteps{run}
 	run.measures["evidence"] = run.evidence
 	if tc.SharedState.Action == config.SharedStateActionWrongCredentials {
 		run.bad = tc.SharedState.BadReplica

@@ -358,6 +358,24 @@ type SharedStateConfig struct {
 	// settle_seconds: the copies the director's rule gives a cluster of that
 	// size. 0: not judged.
 	ScaledOutCopies int `yaml:"scaled_out_copies"`
+	// StoreCPULimit and StoreMemLimit cap the store emulator that keeps the
+	// replicas' shared state, Azurite or MinIO, in place of the one CPU and
+	// the gigabyte that every other container beside the replicas gets. A
+	// store cluster in crash-resistant mode confirms a record only once the
+	// store holds it, so a store emulator at its CPU limit sets the rate of
+	// the whole run, and Azurite needs more CPU for each request as the
+	// objects that it keeps in memory pile up. Empty keeps the helpers' limit.
+	StoreCPULimit string `yaml:"store_cpu_limit"`
+	StoreMemLimit string `yaml:"store_mem_limit"`
+	// NextOnReadyPort makes a rolling action (rolling_kill, rolling_restart)
+	// end the next replica as soon as the replica that replaced the last one
+	// answers 200 on /ready of this port, inside its container, as a
+	// platform's rolling update does with its readiness probe. The action then
+	// waits neither for the set to settle nor for the streams' copies between
+	// two replicas, only once after the last one. The director must open the
+	// port (probe.port in its config). 0: the action waits for the set to
+	// settle and for every stream's copies, as before.
+	NextOnReadyPort int `yaml:"next_on_ready_port"`
 }
 
 // StateWriteToleranceOrDefault returns StateWriteToleranceSeconds, or a tenth
@@ -1101,6 +1119,22 @@ func (tc *TestCase) validateSharedState() error {
 	default:
 		return fmt.Errorf("case %q: shared_state.bad_health must be ok, not_configured, error or starting, got %q", tc.Name, s.BadHealth)
 	}
+	if s.StoreCPULimit != "" {
+		if cpu, err := strconv.ParseFloat(s.StoreCPULimit, 64); err != nil || cpu <= 0 {
+			return fmt.Errorf("case %q: shared_state.store_cpu_limit must be a number of CPUs above 0, such as \"2\", got %q", tc.Name, s.StoreCPULimit)
+		}
+	}
+	if s.NextOnReadyPort != 0 {
+		if s.NextOnReadyPort < 1 || s.NextOnReadyPort > 65535 {
+			return fmt.Errorf("case %q: shared_state.next_on_ready_port must be a port from 1 to 65535, got %d", tc.Name, s.NextOnReadyPort)
+		}
+		if s.Action != SharedStateActionRollingKill && s.Action != SharedStateActionRollingRestart {
+			return fmt.Errorf("case %q: shared_state.next_on_ready_port is only for rolling_kill and rolling_restart, and the action is %q", tc.Name, s.Action)
+		}
+	}
+	if s.StoreMemLimit != "" && !memLimitPattern.MatchString(s.StoreMemLimit) {
+		return fmt.Errorf("case %q: shared_state.store_mem_limit must be a size such as \"2g\" or \"512m\", got %q", tc.Name, s.StoreMemLimit)
+	}
 	if s.StateWriteIntervalSeconds != 0 && s.Action != SharedStateActionStoreCalls {
 		return fmt.Errorf("case %q: shared_state.state_write_interval_seconds is only judged by the store_calls action", tc.Name)
 	}
@@ -1110,6 +1144,10 @@ func (tc *TestCase) validateSharedState() error {
 	}
 	return nil
 }
+
+// memLimitPattern is the form of a memory limit that Docker Compose takes: a
+// whole number, with b, k, m or g after it.
+var memLimitPattern = regexp.MustCompile(`^[1-9][0-9]*[bkmg]?$`)
 
 // azureAccountName is what Azurite and Azure accept as a storage account name.
 var azureAccountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
