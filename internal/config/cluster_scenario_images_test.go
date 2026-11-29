@@ -306,6 +306,11 @@ func TestValidateStepCopies(t *testing.T) {
 			t.Errorf("Validate with copies %q: %v", copies, err)
 		}
 	}
+	tc.Cluster.Scenario.Steps = []ScenarioStep{{Do: "wait_ready"}, {Do: "start_load"}, {Do: "wait_copies", Copies: StepCopiesWanted, MinCopies: 2},
+		{Do: "rolling_restart", Image: "subject", WaitCopies: true, Copies: StepCopiesWanted, MinCopies: 2}}
+	if err := tc.Validate(); err != nil {
+		t.Errorf("Validate with min_copies: %v", err)
+	}
 	for _, c := range []struct {
 		step ScenarioStep
 		want string
@@ -313,6 +318,10 @@ func TestValidateStepCopies(t *testing.T) {
 		{ScenarioStep{Do: "wait_copies", Copies: "all"}, `copies must be "members" or "wanted"`},
 		{ScenarioStep{Do: "rolling_restart", Image: "subject", Copies: StepCopiesWanted}, "copies applies to a rolling_restart only with wait_copies"},
 		{ScenarioStep{Do: "wait_stable", Copies: StepCopiesWanted}, "copies only applies to rolling_restart, wait_copies"},
+		{ScenarioStep{Do: "wait_copies", MinCopies: 2}, "min_copies applies only with copies: wanted"},
+		{ScenarioStep{Do: "wait_copies", Copies: StepCopiesMembers, MinCopies: 2}, "min_copies applies only with copies: wanted"},
+		{ScenarioStep{Do: "wait_copies", Copies: StepCopiesWanted, MinCopies: -1}, "min_copies must not be negative"},
+		{ScenarioStep{Do: "wait_stable", Copies: StepCopiesWanted, MinCopies: 2}, "copies only applies to rolling_restart, wait_copies"},
 	} {
 		tc.Cluster.Scenario.Steps = []ScenarioStep{{Do: "wait_ready"}, {Do: "start_load"}, {Do: "rolling_restart", Image: "subject"}, c.step}
 		if err := tc.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {

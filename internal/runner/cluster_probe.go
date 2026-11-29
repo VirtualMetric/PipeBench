@@ -38,6 +38,12 @@ type healthDoc struct {
 		Quorum         string `json:"quorum"`
 		MetaLeader     string `json:"meta_leader"`
 		Reconfiguring  bool   `json:"reconfiguring"`
+		// MembersBehind names the members that do not answer, or that say by
+		// their own health check that they do not hold what they should. A
+		// stream's leader can call a copy current just after its member
+		// restarted with nothing, and the member knows better (VM-9936). The
+		// director leaves it out while every member is ready.
+		MembersBehind []string `json:"members_behind"`
 	} `json:"cluster"`
 	JetStream *struct {
 		Streams                int `json:"streams"`
@@ -77,6 +83,9 @@ type nodeHealth struct {
 	// (rolling_restart wait_copies).
 	Copies         map[string]streamCopies `json:"-"`
 	ExpectedCopies int                     `json:"-"`
+	// MembersBehind are the members that the node says are behind
+	// (cluster.members_behind).
+	MembersBehind []string `json:"members_behind,omitempty"`
 }
 
 // streamCopies is a stream's copies as one node reports them.
@@ -112,24 +121,51 @@ func (s streamCopies) short(expected int) bool {
 }
 
 // shortOfWanted is short for the copies that the stream's leader wants (wait_copies with copies:
-// wanted), with no copiesLagSlack for a stream of 2 copies. While both copies are in the in-sync
-// set, the leader commits only what both hold, so it never reports the other copy an operation or
-// two behind. A copy that it reports as not current is behind, or out of the in-sync set although it
-// holds every entry, and such a copy can't take the stream over. A kill of the leader then leaves
-// the stream without a leader until the leader is back: a second failure, which 2 copies don't
-// cover.
+// wanted, and a rolling action's settle), by a stricter rule than short. The leader counts a copy
+// as current only once it holds every entry and is in the in-sync set, and a copy out of that set
+// can't take the stream over. A kill of the leader then leaves the stream without a leader until
+// the leader is back: a second failure, which the copies don't cover. So:
+//   - a stream that wants no copy is short: the director reports 0 when it could not read the
+//     stream's settings;
+//   - in a stream of 2 copies, no copy may be offline or behind at all. While both are in the
+//     in-sync set, the leader commits only what both hold, so it never reports the other copy an
+//     operation or two behind;
+//   - in a stream of 3 copies or more, a copy may be up to copiesLagSlack operations behind, as the
+//     slowest copy often is under load, but not offline with no lag: such a copy is out of the
+//     in-sync set, or offline on a stream that takes no writes.
 func (s streamCopies) shortOfWanted() bool {
-	return s.short(s.Desired) || (s.Desired <= 2 && s.Offline > 0)
+	return s.short(s.Desired) || s.Desired == 0 || s.offlineOfWanted()
+}
+
+// offlineOfWanted reports whether a copy that the leader calls offline or behind counts against the
+// stream by shortOfWanted's rule.
+func (s streamCopies) offlineOfWanted() bool {
+	return s.Offline > 0 && (s.Desired <= 2 || s.MaxLag == 0)
 }
 
 // currentOfWanted is how many of the stream's copies are current by shortOfWanted's rule: as
-// currentCopies, but a stream of 2 copies counts no copy that its leader reports as offline or
-// behind, however little it lags.
+// currentCopies, but no copy counts that shortOfWanted holds against the stream.
 func (s streamCopies) currentOfWanted() int {
-	if s.Desired <= 2 && s.Offline > 0 {
+	if s.offlineOfWanted() {
 		return max(0, s.Actual-s.Offline)
 	}
 	return currentCopies(s)
+}
+
+// copiesWant is what a wait for copies asks for (ScenarioStep.Copies and MinCopies).
+type copiesWant struct {
+	copies string // config.StepCopiesMembers (or "") or config.StepCopiesWanted
+	min    int    // with wanted, the fewest copies a stream may want
+}
+
+func (w copiesWant) wanted() bool { return w.copies == config.StepCopiesWanted }
+
+// short reports whether a stream that node h leads lacks a copy by w's rule.
+func (w copiesWant) short(s streamCopies, h nodeHealth) bool {
+	if w.wanted() {
+		return s.shortOfWanted() || s.Desired < w.min
+	}
+	return s.short(h.ExpectedCopies)
 }
 
 // maxStreamCopies is the most copies of a stream the director's bus keeps.
@@ -141,30 +177,30 @@ const maxStreamCopies = 5
 // at most) and every copy current. A round in which no node reports a stream
 // is not complete.
 func copiesComplete(r healthRound) bool {
-	return copiesCompleteFor(r, config.StepCopiesMembers)
+	return copiesCompleteFor(r, copiesWant{})
 }
 
-// copiesCompleteFor is copiesComplete for the copies a step waits for (ScenarioStep.Copies): with
-// "wanted", each stream needs the copies that its leader wants, not one on every member. A cluster
-// of named nodes that keeps 2 copies of each stream then counts as complete once every stream has
-// both, current and in the in-sync set (shortOfWanted).
-func copiesCompleteFor(r healthRound, copies string) bool {
+// copiesCompleteFor is copiesComplete for the copies a step waits for (ScenarioStep.Copies and
+// MinCopies): with "wanted", each stream needs the copies that its leader wants, not one on every
+// member, by shortOfWanted's rule, and at least want.min of them. No node may say that a member is
+// behind. A cluster of named nodes that keeps 2 copies of each stream then counts as complete once
+// every stream has both, current and in the in-sync set.
+func copiesCompleteFor(r healthRound, want copiesWant) bool {
 	streams := map[string]bool{}
 	led := map[string]bool{}
 	for _, h := range r.Nodes {
 		if !h.Reachable || !h.Clustered {
 			continue
 		}
+		if want.wanted() && len(h.MembersBehind) > 0 {
+			return false
+		}
 		for name, s := range h.Copies {
 			streams[name] = true
 			if s.Leader != h.Name {
 				continue
 			}
-			short := s.short(h.ExpectedCopies)
-			if copies == config.StepCopiesWanted {
-				short = s.shortOfWanted()
-			}
-			if short {
+			if want.short(s, h) {
 				return false
 			}
 			led[name] = true
@@ -703,6 +739,7 @@ func parseNodeHealth(n int, raw []byte) nodeHealth {
 		h.Quorum = doc.Cluster.Quorum
 		h.Peers = doc.Cluster.PeersConnected
 		h.Reconfiguring = doc.Cluster.Reconfiguring
+		h.MembersBehind = doc.Cluster.MembersBehind
 	}
 	if doc.JetStream != nil {
 		h.UnderRepl = doc.JetStream.StreamsUnderReplicated
@@ -744,10 +781,13 @@ func describeRound(r healthRound) string {
 }
 
 // describeCopies renders, for each reachable node in a cluster, how many
-// streams it leads, and how many of those lack a copy (rolling_restart
-// wait_copies).
-func describeCopies(r healthRound) string {
+// streams it leads, and how many of those lack a copy by want's rule
+// (wait_copies, rolling_restart wait_copies). With copies: wanted, it also
+// names each short stream with its copies, the copies that are not current and
+// their lag, and the members that a node says are behind.
+func describeCopies(r healthRound, want copiesWant) string {
 	parts := make([]string, 0, len(r.Nodes))
+	var shortNames, behind []string
 	for _, h := range r.Nodes {
 		switch {
 		case !h.Reachable:
@@ -756,22 +796,66 @@ func describeCopies(r healthRound) string {
 			parts = append(parts, fmt.Sprintf("n%d:standalone", h.Node))
 		default:
 			leads, short := 0, 0
-			for _, s := range h.Copies {
+			for name, s := range h.Copies {
 				if s.Leader != h.Name {
 					continue
 				}
 				leads++
-				if s.short(h.ExpectedCopies) {
+				if want.short(s, h) {
 					short++
+					if want.wanted() {
+						shortNames = append(shortNames, describeShortStream(name, h.Node, s))
+					}
 				}
 			}
 			parts = append(parts, fmt.Sprintf("n%d:leads %d streams, %d short of copies", h.Node, leads, short))
+			if want.wanted() && len(h.MembersBehind) > 0 {
+				behind = append(behind, fmt.Sprintf("n%d says these members are behind: %s", h.Node, strings.Join(h.MembersBehind, "; ")))
+			}
 		}
 	}
 	if unled := streamsWithoutLeader(r); len(unled) > 0 {
 		parts = append(parts, "no node leads "+strings.Join(unled, ", "))
 	}
-	return strings.Join(parts, " ")
+	if len(shortNames) > 0 {
+		sort.Strings(shortNames)
+		parts = append(parts, "short: "+strings.Join(shortNames, ", "))
+	}
+	return strings.Join(append(parts, behind...), " ")
+}
+
+// describeShortStream names a stream that the node leads and that lacks a copy: how many copies it
+// wants and has, and which copies are offline or behind, with the furthest one's lag.
+func describeShortStream(name string, node int, s streamCopies) string {
+	d := fmt.Sprintf("%s (n%d leads it: %d of %d copies", name, node, s.Actual, s.Desired)
+	if len(s.OfflinePeers) > 0 {
+		d += fmt.Sprintf(", not current: %s, lag %d", strings.Join(s.OfflinePeers, " "), s.MaxLag)
+	} else if s.Offline > 0 {
+		d += fmt.Sprintf(", %d not current, lag %d", s.Offline, s.MaxLag)
+	}
+	return d + ")"
+}
+
+// twiceInARow wraps ok so that it holds once two rounds in a row satisfy it. A round
+// can be a few seconds old when the step after a wait acts on it, and a copy can
+// fall out of the in-sync set in that time, so a wait for copies asks twice.
+// waitRoundAfter reads the newest round twice a second and can see the same round
+// again: a round counts once, and a round that fails ok starts the count again.
+func twiceInARow(ok func(healthRound) bool) func(healthRound) bool {
+	var last time.Time
+	inARow := 0
+	return func(r healthRound) bool {
+		if !r.At.IsZero() && r.At.Equal(last) {
+			return inARow >= 2
+		}
+		last = r.At
+		if ok(r) {
+			inARow++
+		} else {
+			inARow = 0
+		}
+		return inARow >= 2
+	}
 }
 
 // streamsWithoutLeader names, in order, the streams that a node reports in the
