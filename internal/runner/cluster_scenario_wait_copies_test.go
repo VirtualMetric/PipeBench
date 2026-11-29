@@ -58,11 +58,18 @@ func feedRounds(t *testing.T, round func(i int) healthRound) *clusterProbe {
 }
 
 func copiesRun(p *clusterProbe) *scenarioRun {
-	return &scenarioRun{
+	sr := &scenarioRun{
 		ctx: context.Background(), probe: p, containers: []string{"node-1", "node-2", "node-3"},
 		active: map[int]bool{1: true, 2: true, 3: true}, down: map[int]bool{}, disconnected: map[int]bool{},
 		measures: map[string]float64{}, counts: map[string]int64{}, links: &linkFaults{},
 	}
+	// a kill with wait_copy_out reads its node's /health once more before the kill: the newest round's
+	sr.victimHealth = func(n int) nodeHealth {
+		r, _ := p.latest()
+		h, _ := r.node(n)
+		return h
+	}
+	return sr
 }
 
 // The wait_copies step waits by the rule its copies asks for, fails with a reason when the

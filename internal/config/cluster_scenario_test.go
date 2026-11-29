@@ -168,6 +168,10 @@ func TestValidateClusterScenarioRejects(t *testing.T) {
 			tc.Cluster.Scenario.Expect.MinKillsWithCopyOut = 2
 		}, "from 0 to the 1 kill steps with wait_copy_out"},
 		"a negative floor": {func(tc *TestCase) { tc.Cluster.Scenario.Expect.MinKillsWithCopyOut = -1 }, "min_kills_with_copy_out is -1"},
+		"wait_copy_out with SIGCONT": {func(tc *TestCase) {
+			tc.Cluster.Scenario.Steps[2].WaitCopyOut = "60s"
+			tc.Cluster.Scenario.Steps[2].Signal = "SIGCONT"
+		}, "SIGCONT wakes one"},
 		"count_pending with a negative min": {func(tc *TestCase) {
 			least := int64(-1)
 			tc.Cluster.Scenario.Steps[10].Min = &least

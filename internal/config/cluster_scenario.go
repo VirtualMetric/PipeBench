@@ -421,15 +421,20 @@ type ScenarioStep struct {
 	// WaitCopyOut makes a kill wait, for up to this long, until a stream that
 	// the node leads has its other copies out of the in-sync set, and kill at
 	// that moment, or at the end of the wait when that never happens. Only a
-	// copy that left the set during the wait counts: the stream must first
-	// have all the copies it wants current, and then have no current copy
-	// but the node's own, in rounds of reads in which every member runs and
-	// none says that a member is behind. A copy that is still catching up
-	// after its member started again is a second failure, which the copies
-	// don't cover. So the kill finds this state under load alone, and is
-	// still one failure. The report counts the kills that found it
-	// (kills_with_copy_out), and expect.min_kills_with_copy_out fails a run
-	// that found it too few times, since such a run did not test it.
+	// copy that left the set during the wait counts: two rounds of reads in a
+	// row must find the stream with all the copies it wants current, and the
+	// next one find no current copy but the node's own, listed as offline. A
+	// round counts only while every member runs and is healthy, none says
+	// that a member is behind, and no step's fault is in force (a link, a
+	// disk, the witness, a proxy, a receiver), and one that does not count
+	// starts it all again. A copy that is still catching up after its member
+	// started again is a second failure, which the copies don't cover. Just
+	// before the kill, the node's /health is read once more, and the kill
+	// comes only if the stream is still out. So the kill finds this state
+	// under load alone, and is still one failure. The report counts the kills
+	// that found it (kills_with_copy_out), and expect.min_kills_with_copy_out
+	// fails a run that found it too few times, since such a run did not test
+	// it.
 	WaitCopyOut string `yaml:"wait_copy_out"`
 	// Grace is the stop timeout for stop and restart (default 30s).
 	Grace string `yaml:"grace"`
@@ -498,8 +503,10 @@ type ScenarioStep struct {
 	// fewest requests a receiver_refuse step's receiver must refuse while the
 	// refusal lasts, 1 when it is not set, and the fewest lines a
 	// count_pending step must find still on their way, counted after the
-	// drain, not judged when it is not set. A case that kills a node to test
-	// what the node held fails as untested when the node held nothing.
+	// drain, not judged when it is not set: lines sent before the mark that
+	// reached the receiver only after the step. They were on their way in the
+	// cluster or in the client. The count can't tell which node held them, or
+	// whether the client had them confirmed.
 	Min *int64 `yaml:"min"`
 	Max *int64 `yaml:"max"`
 	// CompareTo names another receiver for an expect_arrived step, and
@@ -1095,6 +1102,11 @@ func (tc *TestCase) validateClusterScenario() error {
 		if st.WaitCopyOut != "" {
 			if d, err := time.ParseDuration(st.WaitCopyOut); err != nil || d <= 0 {
 				return fmt.Errorf("%s: wait_copy_out must be a duration above 0, such as 60s, not %q", where, st.WaitCopyOut)
+			}
+			// SIGCONT wakes a node that SIGSTOP froze, and takes nothing out of
+			// service, so there is nothing for the wait to find
+			if st.Signal == "SIGCONT" {
+				return fmt.Errorf("%s: wait_copy_out waits to take a node out of service, and SIGCONT wakes one", where)
 			}
 			copyOutKills++
 		}

@@ -93,8 +93,9 @@ type pendingCount struct {
 	// the drain: the lines that were still on their way at the step. It is
 	// nil when the count after the drain could not be read.
 	ArrivedLater *int64 `json:"arrived_later,omitempty"`
-	// Min is the fewest lines that must have been on their way at the step
-	// (the step's min), and Soft makes a count below it a note.
+	// Min is the fewest lines sent before the mark that must have reached the
+	// receiver only after the step (the step's min): lines still on their way,
+	// in the cluster or in the client. Soft makes a count below it a note.
 	Min  *int64 `json:"min,omitempty"`
 	Soft bool   `json:"soft,omitempty"`
 }
@@ -110,7 +111,7 @@ func judgePending(p pendingCount) string {
 		return fmt.Sprintf("%s: the lines still on their way at the step could not be counted after the drain, so min %d is not known to hold", p.Name, *p.Min)
 	}
 	if *p.ArrivedLater < *p.Min {
-		return fmt.Sprintf("%s: %d lines sent before mark %q were still on their way at the step, fewer than min %d, so the case did not test what it needs them for",
+		return fmt.Sprintf("%s: %d lines sent before mark %q were still on their way at the step, in the cluster or in the client, fewer than min %d",
 			p.Name, *p.ArrivedLater, p.Mark, *p.Min)
 	}
 	return ""
@@ -383,6 +384,14 @@ type scenarioRun struct {
 	// copyOutKills counts the kills that waited for a copy out of the in-sync
 	// set (wait_copy_out), and copyOutFound the ones that found one.
 	copyOutKills, copyOutFound int
+	// injected holds the faults that steps put in force on the witness, the
+	// proxies and the receivers, until when (zero: until a step ends them).
+	// The members' own faults are in down, disconnected, links, filled and
+	// slowed (faultsInForce).
+	injected map[string]time.Time
+	// victimHealth, when a test sets it, answers for the /health of a node
+	// that a kill with wait_copy_out reads just before the kill (stillOut)
+	victimHealth func(n int) nodeHealth
 
 	// loadPaused says whether a pause_load step froze the load.
 	loadPaused bool
@@ -915,6 +924,7 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 			return false, fmt.Sprintf("the receiver did not start refusing: %v", err), nil
 		}
 		sr.disrupt(i, st.Do, 0)
+		sr.inject(rc.describe()+" refuses", time.Now().Add(d))
 		least := int64(1)
 		if st.Min != nil {
 			least = *st.Min
@@ -1204,6 +1214,11 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 			return false, fmt.Sprintf("docker %s %s: %v", verb, rc.Container, err), nil
 		}
 		sr.disrupt(i, st.Do, 0)
+		if verb == "pause" {
+			sr.inject(rc.describe()+" is paused", time.Time{})
+		} else {
+			sr.endInjected(rc.describe() + " is paused")
+		}
 		if rc.ID != "" {
 			return true, fmt.Sprintf("receiver %s %sd", rc.ID, verb), nil
 		}
@@ -1818,6 +1833,9 @@ func (sr *scenarioRun) witnessAction(i int, st config.ScenarioStep) (bool, strin
 	down := st.Do == "witness_down"
 	if down {
 		sr.disrupt(i, st.Do, 0)
+		sr.inject("the witness is down", time.Time{})
+	} else {
+		sr.endInjected("the witness is down")
 	}
 	switch sr.sc.Witness {
 	case "dir":
@@ -1898,6 +1916,9 @@ func (sr *scenarioRun) proxyAction(i int, st config.ScenarioStep) (bool, string,
 		down := st.Do == "proxy_down"
 		if down {
 			sr.disrupt(i, st.Do, 0)
+			sr.inject("proxy "+st.Proxy+" is down", time.Time{})
+		} else {
+			sr.endInjected("proxy " + st.Proxy + " is down")
 		}
 		if err := toxiproxySetEnabled(port, st.Proxy, !down); err != nil {
 			return false, err.Error(), nil
@@ -1907,6 +1928,11 @@ func (sr *scenarioRun) proxyAction(i int, st config.ScenarioStep) (bool, string,
 	latency, _ := time.ParseDuration(st.Latency)
 	jitter, _ := time.ParseDuration(st.Jitter)
 	sr.disrupt(i, "proxy_latency "+st.Latency, 0)
+	if latency > 0 || jitter > 0 {
+		sr.inject("proxy "+st.Proxy+" adds latency", time.Time{})
+	} else {
+		sr.endInjected("proxy " + st.Proxy + " adds latency")
+	}
 	if err := toxiproxySetLatency(port, st.Proxy, latency, jitter); err != nil {
 		return false, err.Error(), nil
 	}
@@ -2441,6 +2467,15 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 		rows := sr.checkRows()
 		rep.Rows = &rows
 	}
+	rep, v := sr.judgeAfterDrain(rep, gen, recvResults)
+	return rep, v, nil
+}
+
+// judgeAfterDrain is the end of a run with the load, once every line that will
+// arrive has arrived (finish): the steps' counts and windows, the latencies,
+// the leader timeline, and the verdict. It reads the receivers and the
+// prober's rounds only, so a test can drive it.
+func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, recvResults []receiverResult) (scenarioReport, scenarioVerdict) {
 	sr.checkRefusals()
 	// The count_pending steps: count again, now that every line that will
 	// arrive has arrived.
@@ -2610,9 +2645,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 		v.reasons = append(v.reasons, reason)
 	}
 	v.reasons = append(v.reasons, judgeThroughput(rep.WindowRates, ex.Throughput)...)
-	if reason := judgeCopyOutKills(sr.copyOutFound, sr.copyOutKills, ex.MinKillsWithCopyOut); reason != "" {
-		v.reasons = append(v.reasons, reason)
-	}
+	v.reasons = append(v.reasons, copyOutVerdict(rep, ex)...)
 	// A judged rows check that never ran fails here instead of passing
 	// unseen.
 	if reason, _ := judgeRows(rep.Rows, ex.MaxMissingRows, ex.MaxRowsTwice); reason != "" {
@@ -2621,7 +2654,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	rep.Failures = v.reasons
 	rep.Notes = sr.notes
 	v.passed = len(v.reasons) == 0
-	return rep, v, nil
+	return rep, v
 }
 
 // windowRates counts the lines that first reached the receiver in each
@@ -3074,6 +3107,7 @@ func (sr *scenarioRun) finishWithoutLoad(rep scenarioReport) (scenarioReport, sc
 // judged max_duplicates over a count that the receiver's sequence tracker had
 // replaced with zero, so rows that arrived twice went unseen.
 func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool, metricsErr error) (reasons, notes []string) {
+	reasons = append(reasons, copyOutVerdict(rep, ex)...)
 	if ex.MinReceived > 0 {
 		switch {
 		case !dedup:

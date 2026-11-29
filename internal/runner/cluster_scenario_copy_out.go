@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/VirtualMetric/PipeBench/internal/config"
 )
 
 // A kill with wait_copy_out waits for a stream that the node leads to have
@@ -12,32 +14,45 @@ import (
 // A kill at a fixed time finds that state about once in 36 kills under the
 // kill-each case's load, so a run of six kills tests it about once in six runs,
 // and a pass that tested it looks the same as one that did not.
+//
+// The kill must stay one failure, so a find counts only where the stream went
+// from current to out across rounds of reads with nothing else wrong between
+// them: two rounds in a row that count found it current, and the next round
+// that counts found it out. A round counts only while every member runs and is
+// healthy, none says that a member is behind, and no step's fault is in force
+// (faultsInForce). A round that does not count starts it all again. Just
+// before the kill, the victim's /health is read once more, and the kill comes
+// only if the stream is still out.
 
 // copyOutState is what one round of reads says of the streams that the node
 // about to be killed leads: the ones with every copy they want current, and
 // the first one found with no current copy but the node's own.
 type copyOutState struct {
 	// counts is false for a round that can't show the state as one failure:
-	// a member is down, cut off or not healthy, or a member says that a
-	// member is behind.
+	// a member is down, cut off or not healthy, a member says that a member is
+	// behind, or a step's fault is in force.
 	counts  bool
 	current []string
 	out     string
 	peers   []string
 }
 
+// leaderAloneCurrent reports whether a stream that wants 2 copies or more has
+// no current copy but its leader's: every other copy is listed as offline or
+// not current, by the wanted rule (offlineOfWanted). In a stream of 3 copies or
+// more, a listed copy with lag is only behind, not out of the in-sync set, so
+// it does not count.
+func leaderAloneCurrent(s streamCopies) bool {
+	return s.Desired >= 2 && s.offlineOfWanted() && s.Actual-s.Offline <= 1
+}
+
 // copyOutRound reads round r for the streams that node n leads. In a round
-// that counts, a stream that wants 2 copies or more is current when it is not
-// short by shortOfWanted's rule, and it is out when it has no current copy but
-// the leader's own: every other copy is offline, not current, or missing.
+// that counts, a stream is current when it is not short by shortOfWanted's
+// rule, and it is out when it wants 2 copies or more and its leader alone holds
+// a current copy (leaderAloneCurrent).
 func (sr *scenarioRun) copyOutRound(r healthRound, n int) copyOutState {
 	var st copyOutState
-	for m := range sr.active {
-		if sr.down[m] || sr.disconnected[m] {
-			return st
-		}
-	}
-	if !sr.healthy(r) {
+	if len(sr.faultsInForce(r.At)) > 0 || !sr.healthy(r) {
 		return st
 	}
 	for _, h := range r.Nodes {
@@ -57,61 +72,178 @@ func (sr *scenarioRun) copyOutRound(r healthRound, n int) copyOutState {
 	sort.Strings(names)
 	for _, name := range names {
 		s := h.Copies[name]
-		if s.Leader != h.Name || s.Desired < 2 {
+		if s.Leader != h.Name {
 			continue
 		}
 		if !s.shortOfWanted() {
 			st.current = append(st.current, name)
-		} else if st.out == "" && s.Actual-s.Offline <= 1 {
+		} else if st.out == "" && leaderAloneCurrent(s) {
 			st.out, st.peers = name, s.OfflinePeers
 		}
 	}
 	return st
 }
 
-// waitCopyOut waits for up to within for a round in which a stream that node
-// n leads has its other copies out of the in-sync set, after an earlier round
-// of the wait found that stream with all its copies current: a copy that left
-// the set during the wait, under load alone. It counts the kill, and the find,
-// for the report and expect.min_kills_with_copy_out, and records how long it
-// waited under record when it found one. It says when the kill came, as the end
-// of a sentence that starts "sent SIGKILL to node 3".
+// stillOut reports whether node n's own /health, read now, still says that
+// stream has no current copy but n's own. A test answers for the node through
+// sr.victimHealth.
+func (sr *scenarioRun) stillOut(n int, stream string) bool {
+	var h nodeHealth
+	if sr.victimHealth != nil {
+		h = sr.victimHealth(n)
+	} else {
+		h = readNodeHealth(sr.ctx, n, sr.containers[n-1])
+	}
+	s, ok := h.Copies[stream]
+	return h.Reachable && h.Name != "" && ok && s.Leader == h.Name && leaderAloneCurrent(s)
+}
+
+// waitCopyOut waits for up to within for a stream that node n leads to go
+// from current to out, as the top of this file says, and for a read of n's
+// /health right after the round that found it to say so too. It counts the
+// kill, and the find, for the report and expect.min_kills_with_copy_out, and
+// records how long it waited under record when it found one. It says when the
+// kill came, as the end of a sentence that starts "sent SIGKILL to node 3".
 func (sr *scenarioRun) waitCopyOut(n int, within time.Duration, record string) (string, error) {
 	sr.copyOutKills++
 	sr.counts["kills_waiting_for_copy_out"] = int64(sr.copyOutKills)
 	sr.counts["kills_with_copy_out"] = int64(sr.copyOutFound)
 	start := time.Now()
-	wasCurrent := map[string]bool{}
-	var out copyOutState
-	_, found, err := sr.waitRoundAfter(start, within, func(r healthRound) bool {
-		st := sr.copyOutRound(r, n)
-		if !st.counts {
+	deadline := start.Add(within)
+	w := &copyOutWatch{}
+	found := func(r healthRound) bool {
+		if w.again(r.At) {
 			return false
 		}
-		if st.out != "" && wasCurrent[st.out] {
-			out = st
-			return true
-		}
-		for _, name := range st.current {
-			wasCurrent[name] = true
-		}
-		return false
-	})
-	if err != nil {
-		return "", err
+		return w.see(sr.copyOutRound(r, n))
 	}
-	if !found {
-		return fmt.Sprintf("after %s, in which no stream it leads had its other copies leave the in-sync set", within), nil
+	for {
+		_, ok, err := sr.waitRoundAfter(start, time.Until(deadline), found)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return fmt.Sprintf("after %s, in which no stream it leads had its other copies leave the in-sync set", within), nil
+		}
+		// The round can be a few seconds old: its reads began before it was
+		// made. Read the node once more, and kill only if the stream is still
+		// out. Otherwise go on waiting: the copy is back, or the node no longer
+		// says so
+		if sr.stillOut(n, w.out.out) {
+			break
+		}
+		w.reset()
 	}
+	out := w.out
 	ms := time.Since(start).Milliseconds()
 	sr.copyOutFound++
 	sr.counts["kills_with_copy_out"] = int64(sr.copyOutFound)
 	sr.record(record, float64(ms))
-	peers := "missing"
+	// Defensive: a stream counts as out only with a copy listed as offline,
+	// and the director names each copy that it lists
+	peers := "not named"
 	if len(out.peers) > 0 {
 		peers = strings.Join(out.peers, ", ")
 	}
 	return fmt.Sprintf("when stream %s had no current copy but its own, %s into the wait (the other copies: %s)", out.out, fmtMs(ms), peers), nil
+}
+
+// copyOutWatch follows the rounds of one wait for a copy out of the in-sync
+// set. inARow holds, for each stream, how many rounds in a row that count
+// found it current, and out the round that found one of them out after two.
+type copyOutWatch struct {
+	inARow map[string]int
+	last   time.Time
+	out    copyOutState
+}
+
+// again reports whether the round of at was seen already: waitRoundAfter reads
+// the newest round twice a second, and a round must count once.
+func (w *copyOutWatch) again(at time.Time) bool {
+	if !at.IsZero() && at.Equal(w.last) {
+		return true
+	}
+	w.last = at
+	return false
+}
+
+// see takes the next round, and reports whether it found a stream out after
+// two rounds in a row that count found it current. A round that does not
+// count starts every stream again, and so does a round that finds a stream
+// anything but current.
+func (w *copyOutWatch) see(st copyOutState) bool {
+	if !st.counts {
+		w.reset()
+		return false
+	}
+	if st.out != "" && w.inARow[st.out] >= 2 {
+		w.out = st
+		return true
+	}
+	next := make(map[string]int, len(st.current))
+	for _, name := range st.current {
+		next[name] = w.inARow[name] + 1
+	}
+	w.inARow = next
+	return false
+}
+
+// reset starts every stream again.
+func (w *copyOutWatch) reset() { w.inARow = nil }
+
+// faultsInForce lists the faults that steps have put in force at at, sorted:
+// members down or cut off, link and disk faults, and the witness, proxies and
+// receivers that a step took away, slowed or made refuse (sr.injected). A kill
+// made while any of them is in force is not one failure.
+func (sr *scenarioRun) faultsInForce(at time.Time) []string {
+	var out []string
+	for n := range sr.active {
+		if sr.down[n] {
+			out = append(out, fmt.Sprintf("node %d is down", n))
+		}
+		if sr.disconnected[n] {
+			out = append(out, fmt.Sprintf("node %d is cut off", n))
+		}
+	}
+	if sr.links != nil {
+		out = append(out, sr.links.describe()...)
+	}
+	for n := range sr.slowed {
+		out = append(out, fmt.Sprintf("node %d's disk is slowed", n))
+	}
+	for n := range sr.filled {
+		out = append(out, fmt.Sprintf("node %d's disk is full", n))
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	for what, until := range sr.injected {
+		if until.IsZero() || at.Before(until) {
+			out = append(out, what)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// inject notes a fault that a step put in force, until until (zero: until a
+// step ends it), and endInjected one that a step ended.
+func (sr *scenarioRun) inject(what string, until time.Time) {
+	if sr.injected == nil {
+		sr.injected = map[string]time.Time{}
+	}
+	sr.injected[what] = until
+}
+
+func (sr *scenarioRun) endInjected(what string) { delete(sr.injected, what) }
+
+// copyOutVerdict judges expect.min_kills_with_copy_out from the report's
+// counts (waitCopyOut), for a run with the load and one without.
+func copyOutVerdict(rep scenarioReport, ex config.ScenarioExpect) []string {
+	if reason := judgeCopyOutKills(int(rep.Counts["kills_with_copy_out"]), int(rep.Counts["kills_waiting_for_copy_out"]), ex.MinKillsWithCopyOut); reason != "" {
+		return []string{reason}
+	}
+	return nil
 }
 
 // judgeCopyOutKills returns why a run found a copy out of the in-sync set at

@@ -280,7 +280,8 @@ func (run *ssRun) waitCopiesCurrent(deadline time.Time) (time.Duration, []string
 //     with nothing, and the member knows better.
 //
 // Only a round in which every running replica answered and none reports a
-// stream, as a director whose replicas keep no copies, has nothing to wait for.
+// stream, as a director whose replicas keep no copies, has nothing to wait for,
+// and only without min_copies: with a floor, such a round is short.
 func copiesShort(round []copiesAnswer, minCopies int) []string {
 	if len(round) == 0 {
 		return []string{"no replica runs"}
@@ -319,6 +320,11 @@ func copiesShort(round []copiesAnswer, minCopies int) []string {
 		if !led[name] {
 			out = append(out, name+" has no leader that answers")
 		}
+	}
+	// A floor needs streams to judge: before the streams exist, or in a mode
+	// whose replicas keep no copies, it would hold for nothing
+	if minCopies > 0 && len(reported) == 0 && len(out) == 0 {
+		out = append(out, fmt.Sprintf("no replica reports a stream, so min_copies %d has nothing to hold", minCopies))
 	}
 	sort.Strings(out)
 	return out

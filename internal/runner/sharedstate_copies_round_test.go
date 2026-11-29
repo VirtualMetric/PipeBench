@@ -111,6 +111,16 @@ func TestCopiesShort(t *testing.T) {
 			want:  []string{"no replica runs"},
 		},
 		{
+			// a floor needs streams to judge: before they exist, or in a mode whose replicas keep no
+			// copies, it would hold for nothing (the audit of PipeBench #105)
+			name: "a floor with no stream reported",
+			round: []copiesAnswer{
+				{replica: "subject-1", member: "a", health: []byte(`{"node":"a","cluster":{"size":3}}`)},
+			},
+			minCopies: 2,
+			want:      []string{"no replica reports a stream, so min_copies 2 has nothing to hold"},
+		},
+		{
 			// a director whose replicas keep no copies has nothing to wait for
 			name: "every replica answered and none reports a stream",
 			round: []copiesAnswer{
