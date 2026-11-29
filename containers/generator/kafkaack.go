@@ -9,8 +9,20 @@ package main
 // moves on to the next batch only once the broker acknowledged every record of
 // the batch. So the lines a worker counts as acknowledged are SEQ 0 to acked-1
 // of its CONN id, as in http_ack, and the harness judges loss and repeats by
-// them in the same way. A batch that the broker did not acknowledge is
-// produced again, with the next TRY when tries are marked.
+// them in the same way. A batch that failed is produced again, with the next TRY
+// when tries are marked.
+//
+// GENERATOR_HTTP_TIMEOUT bounds a produce only until franz-go sends its records.
+// A batch already on its way is waited for past it, until the broker answers or
+// franz-go's own request timeout ends it, about 20 seconds by default. That keeps
+// the generator from producing a batch again that the broker may store: a later
+// try is then the only copy in the topic.
+//
+// The idempotent producer can still make a copy under one try in one case: a
+// broker that lost the producer's state, as one that was killed or replaced, has
+// franz-go take a new producer ID and send its batches on their way again. A
+// case that kills or replaces brokers therefore can't judge max_repeats 0 on the
+// topic.
 //
 // GENERATOR_TARGET holds the seed brokers, and GENERATOR_KAFKA_TOPIC the topic.
 // The producer is idempotent with acks from all in-sync replicas, as in kafka
@@ -56,8 +68,10 @@ func produceToKafka(cfg config, ac ackConfig, slots []*ackSlot) (func(), error) 
 }
 
 // produceBatch produces the lines of body, one record each, and waits until the
-// broker acknowledged all of them, at most GENERATOR_HTTP_TIMEOUT. It answers 200
-// once it did, as a post that was answered 2xx, and the first error otherwise.
+// broker acknowledged all of them. GENERATOR_HTTP_TIMEOUT ends the wait for the
+// records that were not sent yet (see above). It answers 200 once the broker
+// acknowledged them, as a post that was answered 2xx, and the first error
+// otherwise, which the generator does not count.
 func produceBatch(client *kgo.Client, topic string, body []byte, ac ackConfig) (int, error) {
 	lines := bytes.Split(body, []byte{'\n'})
 	records := make([]*kgo.Record, 0, len(lines))
