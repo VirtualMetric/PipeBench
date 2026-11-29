@@ -239,7 +239,11 @@ type ScenarioExpect struct {
 	// MinRepeats is the fewest lines that the subject must deliver more than
 	// once, at each receiver when there are several, counted as MaxRepeats
 	// counts them. A control case that shows the repeats a setting stops fails
-	// when nothing was repeated, because it then tested nothing.
+	// when nothing was repeated, because it then tested nothing. With kafka_ack,
+	// a broker that lost the producer's state gets franz-go's batches again under
+	// the same try, and those copies count as the subject's repeats. So a case
+	// whose steps kill, stop, restart or replace the brokers that kafka_ack
+	// produces to can't set it.
 	MinRepeats *int64 `yaml:"min_repeats"`
 	// MaxSplitBrainMs is how long two nodes may both name themselves the
 	// cluster's leader in the same round of /health reads.
@@ -1306,7 +1310,36 @@ func (tc *TestCase) validateMaxRepeats(ex ScenarioExpect) error {
 	if !AcknowledgingMode(tc.Generator.Mode) || !strings.EqualFold(tc.Generator.Env["GENERATOR_MARK_TRIES"], "true") {
 		return fmt.Errorf("max_repeats and min_repeats tell the subject's repeats from the client's resends by the tries that the generator marks, so a case that sets one needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES: \"true\"")
 	}
+	floor := ex.MinRepeats != nil
+	for _, own := range ex.Receivers {
+		floor = floor || own.MinRepeats != nil
+	}
+	if floor && tc.Generator.Mode == "kafka_ack" {
+		if step, ok := tc.brokerLosingStep(); ok {
+			return fmt.Errorf("min_repeats can't be judged with the kafka_ack generator on a case whose step %q kills, stops, restarts or replaces the brokers it produces to: a broker that lost the producer's state gets franz-go's batches again under the same try, and the receiver counts those copies as the subject's repeats, so the client could meet the floor", step)
+		}
+	}
 	return nil
+}
+
+// brokerLosingStep answers the first step that kills, stops, restarts or
+// replaces a node, when the generator produces to the subject's own nodes. Such a
+// broker loses the producer's state.
+func (tc *TestCase) brokerLosingStep() (string, bool) {
+	if !strings.Contains(tc.Generator.Target, "subject-") || tc.Cluster == nil || tc.Cluster.Scenario == nil {
+		return "", false
+	}
+	for _, st := range tc.Cluster.Scenario.Steps {
+		switch st.Do {
+		case "kill", "stop", "restart", "rolling_restart", "scale_to":
+			return st.Do, true
+		case "start":
+			if st.EmptyDisk || st.Recover == "reset" {
+				return st.Do, true
+			}
+		}
+	}
+	return "", false
 }
 
 // AcknowledgingMode reports whether a generator mode counts the lines its target

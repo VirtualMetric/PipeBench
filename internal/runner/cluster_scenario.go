@@ -2513,9 +2513,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 		if ex.MaxDuplicates != nil && rep.Duplicates > *ex.MaxDuplicates {
 			v.reasons = append(v.reasons, fmt.Sprintf("%d lines arrived more than once (max_duplicates %d)", rep.Duplicates, *ex.MaxDuplicates))
 		}
-		if len(recvResults) == 1 {
-			v.reasons = append(v.reasons, repeatVerdict(recvResults[0], ex.MaxRepeats, ex.MinRepeats)...)
-		}
+		v.reasons = append(v.reasons, oneReceiverRepeatVerdict(recvResults, ex)...)
 	}
 	if ex.MaxSplitBrainMs != nil && rep.Leadership.SplitBrainMs > *ex.MaxSplitBrainMs {
 		v.reasons = append(v.reasons, fmt.Sprintf("two nodes named themselves the leader for %s (max_split_brain_ms %d)",
@@ -2774,6 +2772,16 @@ func mostRepeats(rep scenarioReport) (repeats, resends int64, marked bool) {
 		marked = true
 	}
 	return repeats, resends, marked
+}
+
+// oneReceiverRepeatVerdict judges max_repeats and min_repeats in a case with one
+// receiver, whose limits are the case's own. A control case with one receiver
+// is judged here, so its min_repeats is too.
+func oneReceiverRepeatVerdict(recvResults []receiverResult, ex config.ScenarioExpect) []string {
+	if len(recvResults) != 1 {
+		return nil
+	}
+	return repeatVerdict(recvResults[0], ex.MaxRepeats, ex.MinRepeats)
 }
 
 // repeatVerdict judges max_repeats and min_repeats at one receiver. Without

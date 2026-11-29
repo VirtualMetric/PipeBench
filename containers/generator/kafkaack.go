@@ -22,7 +22,10 @@ package main
 // broker that lost the producer's state, as one that was killed or replaced, has
 // franz-go take a new producer ID and send its batches on their way again. A
 // case that kills or replaces brokers therefore can't judge max_repeats 0 on the
-// topic.
+// topic. Nor can it judge min_repeats, as those copies count as the subject's
+// repeats and could meet the floor: validation refuses min_repeats with kafka_ack
+// when a step kills, stops, restarts or replaces the subject's nodes that the
+// generator produces to.
 //
 // GENERATOR_TARGET holds the seed brokers, and GENERATOR_KAFKA_TOPIC the topic.
 // The producer is idempotent with acks from all in-sync replicas, as in kafka
