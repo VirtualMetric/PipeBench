@@ -111,6 +111,17 @@ func (s streamCopies) short(expected int) bool {
 	return s.Desired < expected || s.Actual < s.Desired || (s.Offline > 0 && s.MaxLag > copiesLagSlack)
 }
 
+// shortOfWanted is short for the copies that the stream's leader wants (wait_copies with copies:
+// wanted), with no copiesLagSlack for a stream of 2 copies. While both copies are in the in-sync
+// set, the leader commits only what both hold, so it never reports the other copy an operation or
+// two behind. A copy that it reports as not current is behind, or out of the in-sync set although it
+// holds every entry, and such a copy can't take the stream over. A kill of the leader then leaves
+// the stream without a leader until the leader is back: a second failure, which 2 copies don't
+// cover.
+func (s streamCopies) shortOfWanted() bool {
+	return s.short(s.Desired) || (s.Desired <= 2 && s.Offline > 0)
+}
+
 // maxStreamCopies is the most copies of a stream the director's bus keeps.
 const maxStreamCopies = 5
 
@@ -126,7 +137,7 @@ func copiesComplete(r healthRound) bool {
 // copiesCompleteFor is copiesComplete for the copies a step waits for (ScenarioStep.Copies): with
 // "wanted", each stream needs the copies that its leader wants, not one on every member. A cluster
 // of named nodes that keeps 2 copies of each stream then counts as complete once every stream has
-// both, current.
+// both, current and in the in-sync set (shortOfWanted).
 func copiesCompleteFor(r healthRound, copies string) bool {
 	streams := map[string]bool{}
 	led := map[string]bool{}
@@ -139,11 +150,11 @@ func copiesCompleteFor(r healthRound, copies string) bool {
 			if s.Leader != h.Name {
 				continue
 			}
-			expected := h.ExpectedCopies
+			short := s.short(h.ExpectedCopies)
 			if copies == config.StepCopiesWanted {
-				expected = s.Desired
+				short = s.shortOfWanted()
 			}
-			if s.short(expected) {
+			if short {
 				return false
 			}
 			led[name] = true

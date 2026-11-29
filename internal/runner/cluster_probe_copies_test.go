@@ -103,7 +103,9 @@ func TestCopiesCompleteForTheWantedCopies(t *testing.T) {
 	}
 	two := healthRound{Nodes: []nodeHealth{
 		node("1", map[string]streamCopies{"VM_INTAKE_1": {Leader: "1", Desired: 2, Actual: 2}}),
-		node("2", map[string]streamCopies{"VM_INTAKE_2": {Leader: "2", Desired: 2, Actual: 2, Offline: 1, MaxLag: 1}}),
+		node("2", map[string]streamCopies{"VM_INTAKE_2": {Leader: "2", Desired: 2, Actual: 2}}),
+		// A stream of 3 copies may have one a few operations behind under load
+		node("3", map[string]streamCopies{"KV_config": {Leader: "3", Desired: 3, Actual: 3, Offline: 1, MaxLag: 2}}),
 	}}
 	if !copiesCompleteFor(two, config.StepCopiesWanted) {
 		t.Error("every stream has both of the 2 copies it wants, and wanted says it is short")
@@ -117,6 +119,22 @@ func TestCopiesCompleteForTheWantedCopies(t *testing.T) {
 	}}
 	if copiesCompleteFor(behind, config.StepCopiesWanted) {
 		t.Error("a stream whose partner copy is far behind counts as complete")
+	}
+	// A copy that holds every entry but is out of the in-sync set: its leader reports it as not
+	// current, with no lag. It can't take the stream over, so a kill of the leader then is a second
+	// failure
+	outOfSet := healthRound{Nodes: []nodeHealth{
+		node("1", map[string]streamCopies{"VM_INTAKE_1": {Leader: "1", Desired: 2, Actual: 2}}),
+		node("4", map[string]streamCopies{"VM_INTAKE_4": {Leader: "4", Desired: 2, Actual: 2, Offline: 1, OfflinePeers: []string{"1"}}}),
+	}}
+	if copiesCompleteFor(outOfSet, config.StepCopiesWanted) {
+		t.Error("a stream whose partner copy is out of the in-sync set counts as complete")
+	}
+	slightly := healthRound{Nodes: []nodeHealth{
+		node("4", map[string]streamCopies{"VM_INTAKE_4": {Leader: "4", Desired: 2, Actual: 2, Offline: 1, OfflinePeers: []string{"1"}, MaxLag: 1}}),
+	}}
+	if copiesCompleteFor(slightly, config.StepCopiesWanted) {
+		t.Error("a stream of 2 copies whose partner copy is one operation behind counts as complete")
 	}
 	missing := healthRound{Nodes: []nodeHealth{
 		node("1", map[string]streamCopies{"VM_INTAKE_1": {Leader: "1", Desired: 2, Actual: 1}}),
