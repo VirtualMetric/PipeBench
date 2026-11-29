@@ -177,9 +177,11 @@ func main() {
 		linesSent, bytesSent, err = runFile(cfg, &clock)
 	case "http":
 		linesSent, bytesSent, err = runHTTP(cfg, &clock)
-	case "http_ack":
+	case "http_ack", "kafka_ack":
 		// At-least-once HTTP with failover across a list of targets: a line
 		// counts as sent only once a post that carried it was answered 2xx.
+		// kafka_ack produces the same lines to a Kafka topic instead, and a
+		// line counts once the broker acknowledged it (kafkaack.go).
 		linesSent, bytesSent, err = runHTTPAck(cfg, &clock)
 	case "udp":
 		// Plain newline-terminated UDP datagrams. One line per datagram.
@@ -275,6 +277,13 @@ func readinessTarget(cfg config) (string, bool) {
 	switch cfg.Mode {
 	case "tcp":
 		return cfg.Target, true
+	case "kafka_ack":
+		// The seed brokers: wait for the first one
+		brokers := splitTargets(cfg.Target)
+		if len(brokers) == 0 {
+			return "", false
+		}
+		return brokers[0], true
 	case "http_ack":
 		// A list of targets: wait for the first one. The harness starts this
 		// mode once the cluster is ready, so the wait is short.

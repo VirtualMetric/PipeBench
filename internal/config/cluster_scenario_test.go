@@ -655,12 +655,23 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 	if err := marked(nil, "").Validate(); err != nil {
 		t.Fatalf("a case without max_repeats needs no marks: %v", err)
 	}
+	// A case whose subject reads a Kafka topic judges repeats by the same marks
+	kafka := marked(int64p(0), "true")
+	kafka.Generator.Mode = "kafka_ack"
+	if err := kafka.Validate(); err != nil {
+		t.Fatalf("Validate with the kafka_ack generator: %v", err)
+	}
+	other := marked(int64p(0), "true")
+	other.Generator.Mode = "kafka"
+	if err := other.Validate(); err == nil {
+		t.Fatal("Validate took a scenario case whose generator counts no acknowledged lines")
+	}
 	cases := map[string]struct {
 		tc   *TestCase
 		want string
 	}{
-		"max_repeats without marks":  {marked(int64p(0), ""), "needs the http_ack generator with GENERATOR_MARK_TRIES"},
-		"max_repeats with marks off": {marked(int64p(0), "false"), "needs the http_ack generator with GENERATOR_MARK_TRIES"},
+		"max_repeats without marks":  {marked(int64p(0), ""), "needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES"},
+		"max_repeats with marks off": {marked(int64p(0), "false"), "needs the http_ack or kafka_ack generator with GENERATOR_MARK_TRIES"},
 		"a max_repeats less than 0":  {marked(int64p(-1), "true"), "max_repeats must be 0 or more"},
 	}
 	for name, c := range cases {
