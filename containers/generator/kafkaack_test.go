@@ -84,3 +84,45 @@ func TestKafkaAckProducesTheAcknowledgedLinesOnceEach(t *testing.T) {
 		}
 	}
 }
+
+// GENERATOR_KAFKA_PARTITIONER=round_robin spreads a slow load over every
+// partition of the topic.
+func TestKafkaAckSpreadsALoadOverEveryPartitionWhenAsked(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(4, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cluster.Close()
+
+	t.Setenv("GENERATOR_HTTP_BATCH", "1")
+	t.Setenv("GENERATOR_DRAIN_TIMEOUT", "5s")
+	t.Setenv("GENERATOR_KAFKA_PARTITIONER", "round_robin")
+	cfg := config{
+		Mode: "kafka_ack", Target: strings.Join(cluster.ListenAddrs(), ","), KafkaTopic: "in",
+		Rate: 100, Duration: 300 * time.Millisecond, LineSize: 64, Connections: 1,
+	}
+	acked, _, err := runHTTPAck(cfg, &sendClock{})
+	if err != nil || acked < 8 {
+		t.Fatalf("runHTTPAck: %d acknowledged, %v", acked, err)
+	}
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...), kgo.ConsumeTopics("in"),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	partitions := map[int32]bool{}
+	var read int64
+	for deadline := time.Now().Add(10 * time.Second); read < acked && time.Now().Before(deadline); {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		client.PollFetches(ctx).EachRecord(func(r *kgo.Record) {
+			read++
+			partitions[r.Partition] = true
+		})
+		cancel()
+	}
+	if len(partitions) != 4 {
+		t.Fatalf("the records went to %d of the 4 partitions", len(partitions))
+	}
+}

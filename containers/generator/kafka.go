@@ -170,6 +170,12 @@ func newKafkaClient(cfg config) (*kgo.Client, error) {
 		// acks — Produce only blocks once this many records are unacked.
 		kgo.MaxBufferedRecords(500_000),
 	}
+	// GENERATOR_KAFKA_PARTITIONER=round_robin spreads the records over every
+	// partition, one record each in turn. The default sticky partitioner fills one
+	// partition at a time, so a slow load reaches few partitions for a long time.
+	if strings.EqualFold(os.Getenv("GENERATOR_KAFKA_PARTITIONER"), "round_robin") {
+		opts = append(opts, kgo.RecordPartitioner(kgo.RoundRobinPartitioner()))
+	}
 
 	// SASL auth, when the broker requires it. PLAIN and SCRAM-SHA-256/512 are
 	// in the franz-go module already vendored for the producer.
