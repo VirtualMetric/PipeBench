@@ -2666,11 +2666,11 @@ func writeComposeAt(path string, cfg RunConfig, t0 time.Time) error {
 	duration := tc.DurationOrDefault(2 * time.Minute).String()
 
 	// File-based tests need a shared volume between generator and subject.
-	useSharedData := tc.Generator.Mode == "file"
+	useSharedData := writesFiles(tc.Generator.Mode)
 	if tc.MultiGenerator() {
 		// In plural mode `tc.Generator` is unused; scan the list.
 		for _, g := range tc.Generators {
-			if g.Mode == "file" {
+			if writesFiles(g.Mode) {
 				useSharedData = true
 				break
 			}
@@ -3375,4 +3375,11 @@ func localStackHealthRetries(seedDelaySeconds int) int {
 // parsing can never drift apart.
 func parseByteSize(s string) (int64, error) {
 	return config.ParseByteSize(s)
+}
+
+// writesFiles reports whether a generator mode writes files that the subject
+// reads, which the shared /data volume carries between them: file, and
+// file_ack.
+func writesFiles(mode string) bool {
+	return mode == "file" || mode == "file_ack"
 }

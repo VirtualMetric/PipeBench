@@ -291,7 +291,25 @@ type generatorAck struct {
 		// UntoldResends is the lines that the generator may have put twice
 		// under one try mark, once its marks stopped at 63 (kinesis_ack, s3_ack)
 		UntoldResends int64 `json:"untold_resends"`
+		// Rotations is how many times file_ack rotated its files, and
+		// RotationAsked says that it was asked to rotate them
+		Rotations     int64 `json:"rotations"`
+		RotationAsked bool  `json:"rotation_asked"`
+		// RotationMode is how it rotated them: create or copytruncate
+		RotationMode string `json:"rotation_mode"`
 	} `json:"ack"`
+}
+
+// noRotationFailure is why a run whose generator was asked to rotate its files,
+// and rotated none, fails, or "" when it rotated them or was not asked to. Such a
+// run judges the subject without the rotations that its case is about, as after a
+// setting that the generator did not take.
+func noRotationFailure(g *generatorAck) string {
+	if g == nil || g.Ack == nil || !g.Ack.RotationAsked || g.Ack.Rotations > 0 {
+		return ""
+	}
+
+	return "the generator was asked to rotate its files (GENERATOR_FILE_ROTATE_EVERY) and rotated none, so the run did not test a rotation"
 }
 
 // untoldResendsFailure is why a run whose generator may have put lines twice
@@ -2445,6 +2463,12 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	}
 	if why := untoldResendsFailure(gen); why != "" {
 		sr.failures = append(sr.failures, why)
+	}
+	if why := noRotationFailure(gen); why != "" {
+		sr.failures = append(sr.failures, why)
+	}
+	if gen != nil && gen.Ack != nil && gen.Ack.RotationAsked {
+		fmt.Printf("  generator: rotated its files %d times, by %s\n", gen.Ack.Rotations, gen.Ack.RotationMode)
 	}
 
 	// Drain: wait until every acknowledged line arrived at every receiver,

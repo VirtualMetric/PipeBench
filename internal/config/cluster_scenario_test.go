@@ -726,6 +726,32 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 	if err := bucket.Validate(); err == nil || !strings.Contains(err.Error(), "requires an `aws:` or `minio:` block") {
 		t.Fatalf("Validate took the s3_ack generator without a bucket's emulator: %v", err)
 	}
+	// And one whose subject reads the files that the generator appends to
+	files := marked(int64p(0), "true")
+	files.Generator.Mode = "file_ack"
+	if err := files.Validate(); err != nil {
+		t.Fatalf("Validate with the file_ack generator: %v", err)
+	}
+	// The file_ack generator rotates its files through its env, and ignored the
+	// file mode's file_rotation, so a case that set it ran with no rotation
+	files.Generator.FileRotation.Mode = "create"
+	if err := files.Validate(); err == nil || !strings.Contains(err.Error(), "GENERATOR_FILE_ROTATE_EVERY") {
+		t.Fatalf("Validate took file_rotation with the file_ack generator: %v", err)
+	}
+	files.Generator.FileRotation.Mode = ""
+	// A misspelt rotation key would leave file_ack rotating by create, or not at all
+	files.Generator.Env["GENERATOR_FILE_ROTATE_EVERY"] = "20s"
+	files.Generator.Env["GENERATOR_FILE_ROTATION_MODE"] = "copytruncate"
+	if err := files.Validate(); err == nil || !strings.Contains(err.Error(), "GENERATOR_FILE_ROTATION_MODE") {
+		t.Fatalf("Validate took a rotation key that the file_ack generator does not know: %v", err)
+	}
+	delete(files.Generator.Env, "GENERATOR_FILE_ROTATION_MODE")
+	files.Generator.Env["GENERATOR_FILE_ROTATE_MODE"] = "copytruncate"
+	if err := files.Validate(); err != nil {
+		t.Fatalf("Validate refused the file_ack generator's own rotation keys: %v", err)
+	}
+	delete(files.Generator.Env, "GENERATOR_FILE_ROTATE_EVERY")
+	delete(files.Generator.Env, "GENERATOR_FILE_ROTATE_MODE")
 	other := marked(int64p(0), "true")
 	other.Generator.Mode = "kafka"
 	if err := other.Validate(); err == nil {
@@ -735,8 +761,8 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 		tc   *TestCase
 		want string
 	}{
-		"max_repeats without marks":  {marked(int64p(0), ""), "needs the http_ack, kafka_ack, kinesis_ack or s3_ack generator with GENERATOR_MARK_TRIES"},
-		"max_repeats with marks off": {marked(int64p(0), "false"), "needs the http_ack, kafka_ack, kinesis_ack or s3_ack generator with GENERATOR_MARK_TRIES"},
+		"max_repeats without marks":  {marked(int64p(0), ""), "needs the http_ack, kafka_ack, kinesis_ack, s3_ack or file_ack generator with GENERATOR_MARK_TRIES"},
+		"max_repeats with marks off": {marked(int64p(0), "false"), "needs the http_ack, kafka_ack, kinesis_ack, s3_ack or file_ack generator with GENERATOR_MARK_TRIES"},
 		"a max_repeats less than 0":  {marked(int64p(-1), "true"), "max_repeats must be 0 or more"},
 	}
 	for name, c := range cases {
@@ -774,7 +800,7 @@ func TestValidateMinRepeats(t *testing.T) {
 		tc   *TestCase
 		want string
 	}{
-		"min_repeats without marks":       {withRepeats(int64p(1), nil, ""), "needs the http_ack, kafka_ack, kinesis_ack or s3_ack generator with GENERATOR_MARK_TRIES"},
+		"min_repeats without marks":       {withRepeats(int64p(1), nil, ""), "needs the http_ack, kafka_ack, kinesis_ack, s3_ack or file_ack generator with GENERATOR_MARK_TRIES"},
 		"a min_repeats less than 0":       {withRepeats(int64p(-1), nil, "true"), "min_repeats must be 0 or more"},
 		"a min_repeats above max_repeats": {withRepeats(int64p(10), int64p(0), "true"), "min_repeats 10 is more than max_repeats 0"},
 	}
@@ -806,7 +832,7 @@ func TestValidateMinRepeats(t *testing.T) {
 		tc   *TestCase
 		want string
 	}{
-		"a receiver's min_repeats without marks":       {receiver(ScenarioReceiverExpect{MinRepeats: int64p(1)}, nil, ""), "needs the http_ack, kafka_ack, kinesis_ack or s3_ack generator with GENERATOR_MARK_TRIES"},
+		"a receiver's min_repeats without marks":       {receiver(ScenarioReceiverExpect{MinRepeats: int64p(1)}, nil, ""), "needs the http_ack, kafka_ack, kinesis_ack, s3_ack or file_ack generator with GENERATOR_MARK_TRIES"},
 		"a receiver's min_repeats less than 0":         {receiver(ScenarioReceiverExpect{MinRepeats: int64p(-1)}, nil, "true"), "expect.receivers.a.min_repeats must be 0 or more"},
 		"a receiver's min_repeats above max_repeats":   {receiver(ScenarioReceiverExpect{MinRepeats: int64p(10)}, int64p(0), "true"), "expect.receivers.a: min_repeats 10 is more than max_repeats 0"},
 		"a receiver's min_repeats above its own limit": {receiver(ScenarioReceiverExpect{MinRepeats: int64p(10), MaxRepeats: int64p(2)}, nil, "true"), "expect.receivers.a: min_repeats 10 is more than max_repeats 2"},
