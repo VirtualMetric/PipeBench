@@ -2958,11 +2958,12 @@ func mostRepeats(rep scenarioReport) (repeats, resends int64, marked bool) {
 }
 
 // unparsedVerdict judges the lines that reached each receiver without a line
-// number that it could read (seqCheckResult.Unparsed). Such a line arrived cut in
-// two or garbled, and the piece that starts with the number counts as the line,
-// so the loss and repeat checks pass it. The limit is max_unparsed, and 0 when
-// the case does not set it. A receiver that never answered the sequence check
-// has no count to judge.
+// number that it could read (seqCheckResult.Unparsed). A line of the load that
+// arrived cut in two is one of them: the piece that starts with the number counts
+// as the line, so the loss and repeat checks pass it. A garbled line, or a line
+// that the subject wrote itself, counts too. The limit is max_unparsed, and 0
+// when the case does not set it. A receiver that never answered the sequence
+// check counts none, and the run fails for that already.
 func unparsedVerdict(recvResults []receiverResult, maxUnparsed *int64) []string {
 	limit := int64(0)
 	if maxUnparsed != nil {
@@ -2977,7 +2978,7 @@ func unparsedVerdict(recvResults []receiverResult, maxUnparsed *int64) []string 
 		if r.ID != "" {
 			at = "receiver " + r.ID
 		}
-		reasons = append(reasons, fmt.Sprintf("%d lines reached %s without a line number that it could read, so they arrived cut in two or garbled (max_unparsed %d)", r.SeqCheck.Unparsed, at, limit))
+		reasons = append(reasons, fmt.Sprintf("%d lines reached %s without a line number that it could read (max_unparsed %d)", r.SeqCheck.Unparsed, at, limit))
 	}
 	return reasons
 }

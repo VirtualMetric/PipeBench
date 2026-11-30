@@ -255,6 +255,57 @@ func TestACutPieceIsNotTheRecord(t *testing.T) {
 	}
 }
 
+// A blank line is not a record. The TCP receiver and both HTTP endpoints skip it, as
+// the cloud receivers do, so it counts neither as a line nor as a line without a
+// sequence number, which a case that allows none would fail on.
+func TestABlankLineIsNotARecord(t *testing.T) {
+	old := seqTrack
+	t.Cleanup(func() { seqTrack = old })
+	const body = "CONN=7 SEQ=0 TS=1 aaaa\n\n  \r\nCONN=7 SEQ=1 TS=2 bbbb\n\n"
+	check := func(t *testing.T, cnt *counters) {
+		t.Helper()
+		got := seqTrack.check(map[int64]int64{7: 2}, 5)
+		if got.Unique != 2 || got.Missing != 0 || got.Unparsed != 0 || got.Cut != 0 {
+			t.Fatalf("unique %d missing %d unparsed %d cut %d, want 2 0 0 0", got.Unique, got.Missing, got.Unparsed, got.Cut)
+		}
+		if lines, _, _, _ := cnt.totals(); lines != 2 {
+			t.Fatalf("%d lines counted, want 2", lines)
+		}
+	}
+
+	t.Run("tcp", func(t *testing.T) {
+		seqTrack = newSeqTracker(1)
+		cnt := &counters{}
+		sender, conn := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleConn(conn, cnt.newShard(), newValidator(), config{})
+		}()
+		if _, err := sender.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		sender.Close()
+		<-done
+		check(t, cnt)
+	})
+	for name, h := range map[string]func(*counters) http.Handler{
+		"http receive mode":  func(cnt *counters) http.Handler { return newHTTPReceiveHandler(config{}, cnt, newValidator()) },
+		"http data endpoint": func(cnt *counters) http.Handler { return newHTTPDataHandler(config{}, cnt, newValidator()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			seqTrack = newSeqTracker(1)
+			cnt := &counters{}
+			rec := httptest.NewRecorder()
+			h(cnt).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("the post was answered %d", rec.Code)
+			}
+			check(t, cnt)
+		})
+	}
+}
+
 // TestSeqCountsKeepTheHashCountsForLinesWithoutASequence: the tracker is on
 // for every scenario case. Rows from a database carry no sequence number, so
 // the tracker counts no line, and its zeros must not replace the hash-based

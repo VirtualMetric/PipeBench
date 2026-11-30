@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"context"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -397,27 +399,6 @@ func TestRepeatVerdictJudgesTheFewestRepeats(t *testing.T) {
 // TestOneReceiverRepeatVerdictJudgesTheFloor checks the verdict of a case with one
 // receiver, as the control case of a setting is: its min_repeats is judged, and
 // a case with several receivers is left to receiverVerdict.
-// A line cut in two passes the loss and repeat checks, because the piece that
-// starts with its number counts as the line. The rest reaches the receiver
-// without a number, and fails the run unless the case allows that many.
-func TestUnparsedVerdictFailsALineCutInTwo(t *testing.T) {
-	whole := receiverResult{Checked: true, SeqCheck: &seqCheckResult{}}
-	cut := receiverResult{ID: "archive", Checked: true, SeqCheck: &seqCheckResult{Unparsed: 2}}
-	if got := unparsedVerdict([]receiverResult{whole}, nil); len(got) != 0 {
-		t.Fatalf("no line arrived without a number: %q", got)
-	}
-	if got := unparsedVerdict([]receiverResult{whole, cut}, nil); len(got) != 1 || !strings.Contains(got[0], "2 lines reached receiver archive") || !strings.Contains(got[0], "max_unparsed 0") {
-		t.Fatalf("two lines without a number pass a case that sets no limit: %q", got)
-	}
-	two := int64(2)
-	if got := unparsedVerdict([]receiverResult{cut}, &two); len(got) != 0 {
-		t.Fatalf("a case that allows two lines without a number fails on two: %q", got)
-	}
-	if got := unparsedVerdict([]receiverResult{{Checked: false}}, nil); len(got) != 0 {
-		t.Fatalf("a receiver that never answered has no count to judge: %q", got)
-	}
-}
-
 func TestOneReceiverRepeatVerdictJudgesTheFloor(t *testing.T) {
 	floor := int64(5000)
 	none := receiverResult{Checked: true, Duplicates: 0, TriesMarked: true}
@@ -430,4 +411,63 @@ func TestOneReceiverRepeatVerdictJudgesTheFloor(t *testing.T) {
 	if got := oneReceiverRepeatVerdict([]receiverResult{none, none}, config.ScenarioExpect{MinRepeats: &floor}); len(got) != 0 {
 		t.Fatalf("several receivers are judged by receiverVerdict: %q", got)
 	}
+}
+
+// A line cut in two passes the loss and repeat checks, because the piece that
+// starts with its number counts as the line. The rest reaches the receiver
+// without a number, and fails the run unless the case allows that many. One such
+// line fails a case that sets no limit, and a case fails on one line more than
+// its limit.
+func TestUnparsedVerdictFailsALineCutInTwo(t *testing.T) {
+	unparsed := func(id string, n int64) receiverResult {
+		return receiverResult{ID: id, Checked: true, SeqCheck: &seqCheckResult{Unparsed: n}}
+	}
+	if got := unparsedVerdict([]receiverResult{unparsed("", 0)}, nil); len(got) != 0 {
+		t.Fatalf("no line arrived without a number: %q", got)
+	}
+	if got := unparsedVerdict([]receiverResult{unparsed("", 0), unparsed("archive", 1)}, nil); len(got) != 1 || !strings.Contains(got[0], "1 lines reached receiver archive") || !strings.Contains(got[0], "max_unparsed 0") {
+		t.Fatalf("one line without a number passes a case that sets no limit: %q", got)
+	}
+	two := int64(2)
+	if got := unparsedVerdict([]receiverResult{unparsed("archive", 2)}, &two); len(got) != 0 {
+		t.Fatalf("a case that allows two lines without a number fails on two: %q", got)
+	}
+	if got := unparsedVerdict([]receiverResult{unparsed("archive", 3)}, &two); len(got) != 1 || !strings.Contains(got[0], "3 lines reached receiver archive") || !strings.Contains(got[0], "max_unparsed 2") {
+		t.Fatalf("three lines without a number pass a case that allows two: %q", got)
+	}
+	// A receiver that never answered has the zero sequence check that the drain
+	// gives it. The run fails for that already, and the check finds nothing to count
+	late := receiverResult{ID: "late", Checked: false, SeqCheck: &seqCheckResult{}}
+	if got := unparsedVerdict([]receiverResult{late}, nil); len(got) != 0 {
+		t.Fatalf("a receiver that never answered has no count to judge: %q", got)
+	}
+}
+
+// The verdict judges the lines without a number at every receiver, not only at the
+// one that missed the most lines, whose counts head the report. Here receiver a
+// missed more lines, and only receiver b has a line without a number.
+func TestTheVerdictFailsALineWithoutANumberAtAnyReceiver(t *testing.T) {
+	var count atomic.Int64
+	sr := &scenarioRun{
+		ctx: context.Background(), r: &Runner{ctx: context.Background()},
+		recvPort: settableReceiver(t, &count), probe: &clusterProbe{},
+		tc: &config.TestCase{}, sc: &config.ScenarioConfig{},
+		counts: map[string]int64{}, measures: map[string]float64{}, links: &linkFaults{},
+	}
+	recvResults := []receiverResult{
+		{ID: "a", Checked: true, Missing: 5, SeqCheck: &seqCheckResult{Missing: 5}},
+		{ID: "b", Checked: true, SeqCheck: &seqCheckResult{Unparsed: 1}},
+	}
+	rep := scenarioReport{Counts: sr.counts, Receivers: recvResults}
+	takeWorstReceiver(&rep, recvResults)
+	_, v := sr.judgeAfterDrain(rep, nil, recvResults)
+	for _, r := range v.reasons {
+		if strings.HasPrefix(r, "1 lines reached receiver b without a line number") {
+			if v.passed {
+				t.Fatal("the run passed with a line without a number")
+			}
+			return
+		}
+	}
+	t.Fatalf("reasons %q, want one for the line without a number at receiver b", v.reasons)
 }
