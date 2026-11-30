@@ -105,11 +105,13 @@ func checkFilesHoldAcked(t *testing.T, dir string, acked int64, res *ackResult) 
 	return names
 }
 
-// failEveryThird makes every third write of a batch fail after it wrote half the
-// batch and three bytes, which is in the middle of a line, and fails the test
-// when a write finds the file smaller than the write before it left it, other
-// than empty after a rotation: a cut-back. It answers how many writes failed.
-func failEveryThird(t *testing.T) func() int {
+// failSomeWrites makes two writes in every five fail, one right after the other,
+// after each wrote half of what it was given and three bytes, which is in the
+// middle of a line. So the write of the rest of a batch fails too, now and then.
+// It fails the test when a write finds the file smaller than the write before it
+// left it, other than empty after a rotation: a cut-back. It answers how many
+// writes failed.
+func failSomeWrites(t *testing.T) func() int {
 	t.Helper()
 
 	calls, failed := 0, 0
@@ -124,7 +126,7 @@ func failEveryThird(t *testing.T) func() int {
 		}
 		var n int
 		var err error
-		if calls%3 == 0 && len(lines) > 8 {
+		if (calls%5 == 0 || calls%5 == 1) && len(lines) > 8 {
 			failed++
 			n, _ = f.Write(lines[:len(lines)/2+3])
 			err = errors.New("the disk is full")
@@ -184,8 +186,8 @@ func TestFileAckRotatesItsFilesWithoutLosingALine(t *testing.T) {
 			if len(names) < 4 || names[0] != "input-0.log" || names[1] != "input-0.log.1" {
 				t.Fatalf("files = %v, want input-0.log and at least three rotated files", names)
 			}
-			if !res.RotationAsked || res.Rotations != int64(len(names)-1) {
-				t.Fatalf("the summary says rotation asked %v and %d rotations, and there are %d rotated files", res.RotationAsked, res.Rotations, len(names)-1)
+			if !res.RotationAsked || res.Rotations != int64(len(names)-1) || res.RotationMode != mode {
+				t.Fatalf("the summary says rotation asked %v, %d rotations by %q, and there are %d rotated files by %s", res.RotationAsked, res.Rotations, res.RotationMode, len(names)-1, mode)
 			}
 		})
 	}
@@ -215,7 +217,7 @@ func TestFileAckFinishesAFailedWriteInsteadOfCuttingItBack(t *testing.T) {
 	for _, mode := range []string{"", "create", "copytruncate"} {
 		t.Run("rotation "+mode, func(t *testing.T) {
 			dir := t.TempDir()
-			failed := failEveryThird(t)
+			failed := failSomeWrites(t)
 			t.Setenv("GENERATOR_RETRY_BACKOFF", "5ms")
 			if mode != "" {
 				t.Setenv("GENERATOR_FILE_ROTATE_MODE", mode)
@@ -262,8 +264,8 @@ func TestFileAckAFileHoldsABatchOnceItsWriteIsAnswered(t *testing.T) {
 
 // A create rotation whose new file can't be opened leaves the worker with no file
 // open, and the next write opens it, rather than failing on the closed file for
-// the rest of the run. The rotation is done: the next write does not rotate the
-// new, empty file again.
+// the rest of the run. The rotation is done: the next write does not rotate again,
+// which would rename the new file over <file>.1 and lose the lines it holds.
 func TestFileAckOpensTheFileThatARotationCouldNotOpen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "in.log")
@@ -272,28 +274,56 @@ func TestFileAckOpensTheFileThatARotationCouldNotOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(w.close)
+	if code, err := w.write([]byte("CONN=0 SEQ=0 TS=1 TRY=1 x")); err != nil || code != 200 {
+		t.Fatalf("the first write: %d %v", code, err)
+	}
 	w.next = time.Now()
 
 	previous := openFileAckPath
 	openFileAckPath = func(string) (*os.File, error) { return nil, errors.New("too many open files") }
 	t.Cleanup(func() { openFileAckPath = previous })
-	if _, err := w.write([]byte("CONN=0 SEQ=0 TS=1 TRY=1 x")); err == nil {
+	if _, err := w.write([]byte("CONN=0 SEQ=1 TS=1 TRY=1 x")); err == nil {
 		t.Fatal("the write whose rotation could not open the new file answered no error")
 	}
 	openFileAckPath = previous
 
-	if code, err := w.write([]byte("CONN=0 SEQ=0 TS=1 TRY=2 x")); err != nil || code != 200 {
+	if code, err := w.write([]byte("CONN=0 SEQ=1 TS=1 TRY=2 x")); err != nil || code != 200 {
 		t.Fatalf("the write after the failed open: %d %v", code, err)
 	}
-	got, err := os.ReadFile(path)
-	if err != nil || string(got) != "CONN=0 SEQ=0 TS=1 TRY=2 x\n" {
+	if got, err := os.ReadFile(path); err != nil || string(got) != "CONN=0 SEQ=1 TS=1 TRY=2 x\n" {
 		t.Fatalf("the new file holds %q, %v", got, err)
 	}
-	if _, err := os.Stat(path + ".1"); err != nil {
-		t.Fatalf("the rotated file: %v", err)
+	if got, err := os.ReadFile(path + ".1"); err != nil || string(got) != "CONN=0 SEQ=0 TS=1 TRY=1 x\n" {
+		t.Fatalf("the rotated file holds %q, %v, want the line written before the rotation", got, err)
 	}
 	if _, err := os.Stat(path + ".2"); err == nil || w.rotations != 1 {
 		t.Fatalf("the file was rotated %d times, want once", w.rotations)
+	}
+}
+
+// A create rotation whose Close fails drops the handle all the same, and the next
+// write opens the file again, rather than failing on the closed file for the rest
+// of the run.
+func TestFileAckOpensTheFileAgainAfterARotationWhoseCloseFailed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "in.log")
+	w, err := openFileAck(path, "create", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.close)
+
+	// A file that is closed already answers Close with an error
+	_ = w.f.Close()
+	w.next = time.Now()
+	if _, err := w.write([]byte("CONN=0 SEQ=0 TS=1 TRY=1 x")); err == nil {
+		t.Fatal("the write whose rotation could not close the file answered no error")
+	}
+	if code, err := w.write([]byte("CONN=0 SEQ=0 TS=1 TRY=2 x")); err != nil || code != 200 {
+		t.Fatalf("the write after the failed close: %d %v", code, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "CONN=0 SEQ=0 TS=1 TRY=2 x\n" {
+		t.Fatalf("the file holds %q, %v", got, err)
 	}
 }
 
@@ -321,6 +351,40 @@ func TestFileAckEndsItsFileWithAWholeLineWhenItCloses(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if string(got) != "CONN=0 SEQ=4 TS=1 TRY=1 x\n" {
 		t.Fatalf("the closed file holds %q", got)
+	}
+}
+
+// The write of the rest of a batch can fail too. The batch is acknowledged only
+// once all of it is in the file, and the file then holds it once.
+func TestFileAckAcknowledgesABatchOnlyOnceItsRestIsWritten(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "in.log")
+	w, err := openFileAck(path, "create", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.close)
+	body := []byte("CONN=0 SEQ=4 TS=1 TRY=1 xxxxxxxxxxxxxxxxxxxx\nCONN=0 SEQ=5 TS=1 TRY=1 yyyyyyyyyyyyyyyyyyyy")
+	calls := 0
+	previous := writeFileAck
+	writeFileAck = func(f *os.File, lines []byte) (int, error) {
+		calls++
+		if calls <= 2 {
+			n, _ := f.Write(lines[:len(lines)/2])
+			return n, errors.New("the disk is full")
+		}
+		return f.Write(lines)
+	}
+	t.Cleanup(func() { writeFileAck = previous })
+
+	for i, want := range []bool{false, false, true} {
+		code, err := w.write(body)
+		if acked := err == nil && code == 200; acked != want {
+			t.Fatalf("write %d: acknowledged %v (%d, %v), want %v", i+1, acked, code, err, want)
+		}
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(body)+"\n" {
+		t.Fatalf("the file holds %q, want the batch once", got)
 	}
 }
 

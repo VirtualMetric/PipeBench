@@ -76,6 +76,8 @@ type ackResult struct {
 	// a run that was asked to and rotated nothing.
 	Rotations     int64 `json:"rotations,omitempty"`
 	RotationAsked bool  `json:"rotation_asked,omitempty"`
+	// RotationMode is how file_ack rotated its files: create or copytruncate
+	RotationMode string `json:"rotation_mode,omitempty"`
 }
 
 // lastAckResult carries the http_ack summary from runHTTPAck to main, which
@@ -489,6 +491,7 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 	case "file_ack":
 		res.Rotations = fileAckRotations.Load()
 		res.RotationAsked = fileAckRotationAsked.Load()
+		res.RotationMode, _ = fileAckRotationMode.Load().(string)
 	}
 	lastAckResult = res
 	return res.LinesAcked, stats.ackedB.Load(), nil

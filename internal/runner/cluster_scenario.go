@@ -291,6 +291,8 @@ type generatorAck struct {
 		// RotationAsked says that it was asked to rotate them
 		Rotations     int64 `json:"rotations"`
 		RotationAsked bool  `json:"rotation_asked"`
+		// RotationMode is how it rotated them: create or copytruncate
+		RotationMode string `json:"rotation_mode"`
 	} `json:"ack"`
 }
 
@@ -2457,7 +2459,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 		sr.failures = append(sr.failures, why)
 	}
 	if gen != nil && gen.Ack != nil && gen.Ack.RotationAsked {
-		fmt.Println("  generator: rotated its files", gen.Ack.Rotations, "times")
+		fmt.Printf("  generator: rotated its files %d times, by %s\n", gen.Ack.Rotations, gen.Ack.RotationMode)
 	}
 
 	// Drain: wait until every acknowledged line arrived at every receiver,

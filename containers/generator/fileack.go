@@ -64,6 +64,7 @@ var openFileAckPath = func(path string) (*os.File, error) {
 var (
 	fileAckRotations     atomic.Int64
 	fileAckRotationAsked atomic.Bool
+	fileAckRotationMode  atomic.Value
 )
 
 // fileAckFile is the file of one file_ack worker.
@@ -127,6 +128,10 @@ func appendToFiles(cfg config, slots []*ackSlot) (func(), error) {
 	}
 	fileAckRotations.Store(0)
 	fileAckRotationAsked.Store(every > 0)
+	fileAckRotationMode.Store("")
+	if every > 0 {
+		fileAckRotationMode.Store(mode)
+	}
 
 	files := make([]*fileAckFile, 0, len(slots))
 	closeAll := func() {
@@ -278,10 +283,13 @@ func (w *fileAckFile) rotate() error {
 		return nil
 	}
 
-	if err := w.f.Close(); err != nil {
+	// The handle goes whatever Close answers: a closed file is no use to the
+	// next write, which opens the file again
+	err := w.f.Close()
+	w.f = nil
+	if err != nil {
 		return fmt.Errorf("rotate %s: close: %w", w.path, err)
 	}
-	w.f = nil
 	if err := os.Rename(w.path, rotated); err != nil {
 		// The file stays where it was, open again to append to
 		return errors.Join(fmt.Errorf("rotate %s: %w", w.path, err), w.open())

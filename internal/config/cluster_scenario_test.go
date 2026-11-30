@@ -739,6 +739,19 @@ func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 		t.Fatalf("Validate took file_rotation with the file_ack generator: %v", err)
 	}
 	files.Generator.FileRotation.Mode = ""
+	// A misspelt rotation key would leave file_ack rotating by create, or not at all
+	files.Generator.Env["GENERATOR_FILE_ROTATE_EVERY"] = "20s"
+	files.Generator.Env["GENERATOR_FILE_ROTATION_MODE"] = "copytruncate"
+	if err := files.Validate(); err == nil || !strings.Contains(err.Error(), "GENERATOR_FILE_ROTATION_MODE") {
+		t.Fatalf("Validate took a rotation key that the file_ack generator does not know: %v", err)
+	}
+	delete(files.Generator.Env, "GENERATOR_FILE_ROTATION_MODE")
+	files.Generator.Env["GENERATOR_FILE_ROTATE_MODE"] = "copytruncate"
+	if err := files.Validate(); err != nil {
+		t.Fatalf("Validate refused the file_ack generator's own rotation keys: %v", err)
+	}
+	delete(files.Generator.Env, "GENERATOR_FILE_ROTATE_EVERY")
+	delete(files.Generator.Env, "GENERATOR_FILE_ROTATE_MODE")
 	other := marked(int64p(0), "true")
 	other.Generator.Mode = "kafka"
 	if err := other.Validate(); err == nil {
