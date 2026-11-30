@@ -622,15 +622,9 @@ func (r *Runner) runClusterScenario(tc *config.TestCase, subject config.Subject)
 		defer sampler.finish(r.ctx)
 	}
 
-	for i, st := range sc.Steps {
-		if err := r.ctx.Err(); err != nil {
-			return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
-		}
-		if err := sr.runStep(i, st); err != nil {
-			return results.RunResult{}, err
-		}
+	if err := sr.runSteps(sc.Steps); err != nil {
+		return results.RunResult{}, err
 	}
-	sr.stepsEnded = time.Now()
 	sr.restoreAtEnd(r.ctx)
 	if sr.loadStarted.IsZero() {
 		sr.notes = append(sr.notes, "no step started the load, so it ran from the end of the steps")
@@ -1507,14 +1501,16 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		}
 		sr.disrupt(i, "kill "+sig, n)
 		// SIGCONT wakes a node that SIGSTOP froze; every other signal this
-		// step sends takes the node out of service.
-		if sig == "SIGCONT" {
-			delete(sr.down, n)
-		} else {
+		// step sends takes the node out of service. A node is up again only
+		// once the signal went
+		if sig != "SIGCONT" {
 			sr.down[n] = true
 		}
 		if err := dockerCmd(sr.ctx, 30*time.Second, "kill", "-s", sig, c); err != nil {
 			return false, fmt.Sprintf("docker kill -s %s %s: %v", sig, c, err), nil
+		}
+		if sig == "SIGCONT" {
+			delete(sr.down, n)
 		}
 		return true, fmt.Sprintf("sent %s to node %d%s", sig, n, found), nil
 	case "stop":
@@ -1529,10 +1525,10 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		return true, fmt.Sprintf("stopped node %d in %s", n, fmtMs(time.Since(start).Milliseconds())), nil
 	case "restart":
 		sr.disrupt(i, "restart", n)
-		delete(sr.down, n)
 		if err := dockerCmd(sr.ctx, grace+60*time.Second, "restart", "-t", graceSecs, c); err != nil {
 			return false, fmt.Sprintf("docker restart %s: %v", c, err), nil
 		}
+		delete(sr.down, n)
 		sr.relink(n)
 		return true, fmt.Sprintf("restarted node %d in %s", n, fmtMs(time.Since(start).Milliseconds())), nil
 	case "start":
@@ -1543,13 +1539,13 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 			}
 		}
 		sr.disrupt(i, "start", n)
-		delete(sr.down, n)
 		if st.Image != "" {
 			detail, failure := sr.moveNodeToImage(i, n, st.Image)
 			if failure != "" {
 				_ = os.Remove(argsFile)
 				return false, failure, nil
 			}
+			delete(sr.down, n)
 			sr.active[n] = true
 			sr.relink(n)
 			if st.Recover == "" {
@@ -1586,6 +1582,7 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 			_ = os.Remove(argsFile)
 			return false, fmt.Sprintf("docker start %s: %v", c, err), nil
 		}
+		delete(sr.down, n)
 		sr.active[n] = true
 		sr.relink(n)
 		if st.Recover != "" {
@@ -1622,11 +1619,12 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		if st.Do == "pause" {
 			sr.disrupt(i, "pause", n)
 			sr.down[n] = true
-		} else {
-			delete(sr.down, n)
 		}
 		if err := dockerCmd(sr.ctx, 30*time.Second, st.Do, c); err != nil {
 			return false, fmt.Sprintf("docker %s %s: %v", st.Do, c, err), nil
+		}
+		if st.Do == "unpause" {
+			delete(sr.down, n)
 		}
 		return true, fmt.Sprintf("%sd node %d", st.Do, n), nil
 	case "disconnect":
@@ -1982,6 +1980,7 @@ func (sr *scenarioRun) scaleTo(i int, st config.ScenarioStep) (bool, string, err
 			return false, fmt.Sprintf("starting %v: %v", services, err), nil
 		}
 		for _, n := range started {
+			delete(sr.down, n)
 			sr.relink(n)
 		}
 	} else {
@@ -2081,6 +2080,8 @@ func (sr *scenarioRun) rollingRestart(i int, st config.ScenarioStep) (bool, stri
 		if failure != "" {
 			return false, failure, nil
 		}
+		// The node is back, also one that a step had stopped
+		delete(sr.down, n)
 		sr.relink(n)
 		// Only a round that began once the node was back counts. The
 		// disruption is noted before the node stops, and a round read while
@@ -2625,7 +2626,7 @@ func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, re
 		fmtMs(rep.Leadership.SplitBrainMs), fmtMs(rep.Leadership.StreamSplitMs), fmtMs(rep.Leadership.StreamLeaderlessMs))
 
 	// Verdict.
-	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedByItself(rounds)...)}
+	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedAtVerdict(rounds)...)}
 	ex := sr.sc.Expect
 	if ex.MinAcked > 0 && rep.Acked < ex.MinAcked {
 		v.reasons = append(v.reasons, fmt.Sprintf("only %d lines were acknowledged, fewer than min_acked %d", rep.Acked, ex.MinAcked))
@@ -3125,7 +3126,7 @@ func (sr *scenarioRun) finishWithoutLoad(rep scenarioReport) (scenarioReport, sc
 	rep.HealthTrail = healthTrail(rounds)
 	fmt.Printf("  leadership: %d rounds read, %d leader changes, most self-named leaders at once %d, two-leader time %s\n",
 		rep.Leadership.Rounds, rep.Leadership.LeaderChanges, rep.Leadership.MaxSelfClaimed, fmtMs(rep.Leadership.SplitBrainMs))
-	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedByItself(rounds)...)}
+	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedAtVerdict(rounds)...)}
 	reasons, notes := withoutLoadVerdict(rep, sr.sc.Expect, sr.tc.Correctness.ValidateDedup, metricsErr)
 	v.reasons = append(v.reasons, reasons...)
 	sr.notes = append(sr.notes, notes...)
@@ -3570,12 +3571,54 @@ func arrivalsAfter(tl receiverTimeline, at time.Time) (last time.Time, count int
 	return last, count
 }
 
+// runSteps runs the case's steps in order, and notes when the last one ended
+// (stepsEnded): from then on no step takes a node down, and a node that stops
+// has stopped by itself (stoppedByItself).
+func (sr *scenarioRun) runSteps(steps []config.ScenarioStep) error {
+	for i, st := range steps {
+		if err := sr.ctx.Err(); err != nil {
+			return fmt.Errorf("interrupted: %w", err)
+		}
+		if err := sr.runStep(i, st); err != nil {
+			return err
+		}
+	}
+	sr.stepsEnded = time.Now()
+	return nil
+}
+
+// testContainerStates, when a test sets it, answers for containerStates at the
+// verdict (stoppedAtVerdict). Tests only.
+var testContainerStates func(containers []string) map[string]string
+
+// stoppedAtVerdict reads every node's container once more as the verdict is
+// made, and returns the failures of stoppedByItself over the probe's rounds
+// and that read. The probe's newest round is a few seconds old by then, and a
+// node that stopped since would pass. A case without a generator has no
+// drain, so it is checked only up to its verdict.
+func (sr *scenarioRun) stoppedAtVerdict(rounds []healthRound) []string {
+	if sr.stepsEnded.IsZero() {
+		return nil
+	}
+	read := testContainerStates
+	if read == nil {
+		read = func(containers []string) map[string]string { return containerStates(sr.ctx, containers) }
+	}
+	states := read(sr.containers)
+	last := healthRound{At: time.Now()}
+	for i, c := range sr.containers {
+		last.Nodes = append(last.Nodes, nodeHealth{Node: i + 1, State: states[c]})
+	}
+	return sr.stoppedByItself(append(append([]healthRound(nil), rounds...), last))
+}
+
 // stoppedByItself returns a failure for each node that stopped by itself
-// after the last step: a node that is a member, and that no step took down, cut
-// off or paused, whose container a round read after the steps found not
-// running, up to the end of the drain. Before, nothing looked at the nodes
-// after the last step, and a node that stopped by itself, crashed or ran out
-// of memory there passed unseen as long as no confirmed line was lost.
+// after the last step: a node that is a member, and that no step took down or
+// paused, whose container a round read after the steps found not running, up
+// to the verdict. A node that a step cut off still runs its container, so it
+// counts. Before, nothing looked at the nodes after the last step, and a node
+// that stopped by itself, crashed or ran out of memory there passed unseen as
+// long as no confirmed line was lost.
 func (sr *scenarioRun) stoppedByItself(rounds []healthRound) []string {
 	if sr.stepsEnded.IsZero() {
 		return nil
@@ -3588,12 +3631,12 @@ func (sr *scenarioRun) stoppedByItself(rounds []healthRound) []string {
 		}
 		for _, h := range r.Nodes {
 			n := h.Node
-			if !sr.active[n] || sr.down[n] || sr.disconnected[n] || stopped[n] || h.State == "" || h.State == "running" {
+			if !sr.active[n] || sr.down[n] || stopped[n] || h.State == "" || h.State == "running" {
 				continue
 			}
 			stopped[n] = true
-			out = append(out, fmt.Sprintf("node %d stopped by itself after the last step: its container was %s at %s, and no step had taken it down",
-				n, h.State, r.At.Format("15:04:05")))
+			out = append(out, fmt.Sprintf("node %d stopped by itself: its container was %s at %s UTC, after the last step, and no step had taken it down",
+				n, h.State, r.At.UTC().Format("15:04:05.000")))
 		}
 	}
 	return out

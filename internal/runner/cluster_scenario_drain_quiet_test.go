@@ -15,10 +15,15 @@ import (
 // The drain stops early after the case's quiet time with no new line, not after a fixed 30
 // seconds. A receiver that counts its lines only once a slow poll ends, as the S3 receiver over a
 // bucket of many objects, needs a longer quiet time, or the drain stops with lines that had
-// arrived counted as missing. Here a receiver whose count never moves is drained with a quiet time
-// of 1 second, and the drain stops after it, long before the deadline.
+// arrived counted as missing. Here the drain that a run uses (checkReceiver) reads a receiver
+// whose count never moves with a quiet time of 1 second, and stops after it, long before the
+// deadline. A case can't set less than 30 seconds; the test sets the field itself to stay short.
 func TestTheDrainStopsAfterTheCaseQuietTime(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			_, _ = w.Write([]byte("{}"))
+			return
+		}
 		_ = json.NewEncoder(w).Encode(seqCheckResult{Acked: 10, ReceivedAcked: 5, Missing: 5})
 	}))
 	t.Cleanup(srv.Close)
@@ -30,12 +35,12 @@ func TestTheDrainStopsAfterTheCaseQuietTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sr := &scenarioRun{ctx: context.Background(), sc: &config.ScenarioConfig{DrainQuietSeconds: 1}}
+	sr := &scenarioRun{ctx: context.Background(), r: &Runner{ctx: context.Background()}, sc: &config.ScenarioConfig{DrainQuietSeconds: 1}}
 	start := time.Now()
-	check, checked, err := sr.drainReceiver(scenarioReceiver{Port: p}, map[string]int64{"0": 10}, time.Now().Add(20*time.Second))
+	res, err := sr.checkReceiver(scenarioReceiver{Port: p}, map[string]int64{"0": 10}, time.Now().Add(20*time.Second))
 	took := time.Since(start)
-	if !checked || err != nil || check.Missing != 5 {
-		t.Fatalf("checked %v, err %v, missing %d; want a check with 5 missing", checked, err, check.Missing)
+	if err != nil || !res.Checked || res.Missing != 5 {
+		t.Fatalf("checked %v, err %v, missing %d; want a check with 5 missing", res.Checked, err, res.Missing)
 	}
 	if took > 8*time.Second {
 		t.Fatalf("the drain took %v with a quiet time of 1 s: it did not use the case's quiet time", took.Round(time.Millisecond))

@@ -154,6 +154,7 @@ func TestValidateRowsCheck(t *testing.T) {
 		"unknown writer":                       {func(tc *TestCase) { tc.Cluster.Scenario.Rows.Writer = "ghost" }, `writer "ghost"`},
 		"negative drain":                       {func(tc *TestCase) { tc.Cluster.Scenario.Rows.DrainSeconds = -1 }, "drain_seconds"},
 		"negative drain quiet":                 {func(tc *TestCase) { tc.Cluster.Scenario.DrainQuietSeconds = -1 }, "drain_quiet_seconds"},
+		"short drain quiet":                    {func(tc *TestCase) { tc.Cluster.Scenario.DrainQuietSeconds = 29 }, "drain_quiet_seconds must be 30 or more"},
 		"judge without rows":                   {func(tc *TestCase) { tc.Cluster.Scenario.Rows = nil }, "max_missing_rows needs"},
 		"twice without rows": {func(tc *TestCase) {
 			tc.Cluster.Scenario.Rows = nil

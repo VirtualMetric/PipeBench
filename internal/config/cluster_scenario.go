@@ -90,11 +90,14 @@ type ScenarioConfig struct {
 	DrainSeconds int `yaml:"drain_seconds"`
 
 	// DrainQuietSeconds is how long the drain goes on with no new line at a
-	// receiver before it stops early (default 30). A receiver that updates
-	// its count only once a slow poll ends needs more. The S3 receiver lists
-	// the whole bucket and reads every new object on each poll: with about
-	// 70,000 objects of 1 KB, one poll took longer than 30 seconds, and the
-	// drain stopped with lines that had arrived counted as missing.
+	// receiver before it stops early (default 30, and 30 at the least). A
+	// receiver that updates its count only once a slow poll ends needs more.
+	// The S3 receiver lists the whole bucket and reads every new object on
+	// each poll: with about 70,000 objects of 1 KB, one poll took longer than
+	// 30 seconds, and the drain stopped with lines that had arrived counted as
+	// missing. A shorter time is refused: the drain also waits this long for
+	// late repeats once nothing is missing, and a quiet time of 1 second
+	// stopped it before a repeat that came 5 seconds in.
 	DrainQuietSeconds int `yaml:"drain_quiet_seconds"`
 
 	// Throughput marks a case that loads the cluster at a realistic rate, or
@@ -1823,8 +1826,8 @@ func (tc *TestCase) validateScenarioDiskAndRows(maxNodes int) error {
 			return fmt.Errorf("case %q: cluster.scenario.rows.drain_seconds must not be negative", tc.Name)
 		}
 	}
-	if sc.DrainQuietSeconds < 0 {
-		return fmt.Errorf("case %q: cluster.scenario.drain_quiet_seconds must not be negative", tc.Name)
+	if sc.DrainQuietSeconds != 0 && sc.DrainQuietSeconds < 30 {
+		return fmt.Errorf("case %q: cluster.scenario.drain_quiet_seconds must be 30 or more: the drain also waits that long for late repeats", tc.Name)
 	}
 	if sc.Expect.MaxMissingRows != nil && sc.Rows == nil {
 		return fmt.Errorf("case %q: expect.max_missing_rows needs cluster.scenario.rows", tc.Name)

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -503,12 +504,14 @@ func TestDuplicatesWithoutTheSettingSayWhatTheySaidBefore(t *testing.T) {
 // after it that arrived, so that a reader can tell which disruption lost the lines: they were sent
 // between the two. Where every line is sampled, those are the lines right beside the range. Where
 // only some are, they are the nearest sampled ones, and a range with no sampled line on one side
-// has 0 there.
+// has 0 there. The lines arrive in a shuffled order, as lines from several nodes do, so the nearest
+// line on each side must be found by its SEQ, not by when it arrived.
 func TestEachMissingRangeCarriesTheSendTimesAroundIt(t *testing.T) {
 	base := time.Now().Add(-time.Minute).UnixNano()
 	sentOf := func(seq int) int64 { return base + int64(seq)*int64(time.Millisecond) }
+	rng := rand.New(rand.NewPCG(1, 2))
 	feed := func(tr *seqTracker, lost func(seq int) bool) {
-		for seq := 0; seq < 100; seq++ {
+		for _, seq := range rng.Perm(100) {
 			if !lost(seq) {
 				tr.record([]byte(fmt.Sprintf("CONN=0 SEQ=%d TS=%d pad", seq, sentOf(seq))), time.Now().UnixNano())
 			}
@@ -531,6 +534,15 @@ func TestEachMissingRangeCarriesTheSendTimesAroundIt(t *testing.T) {
 	want = [][2]int64{{sentOf(30), sentOf(50)}, {sentOf(60), sentOf(80)}}
 	if fmt.Sprint(c0.MissingSentNs) != fmt.Sprint(want) {
 		t.Fatalf("send times with every 10th line sampled: %v, want %v", c0.MissingSentNs, want)
+	}
+
+	// the first lines are lost: nothing arrived before the range
+	tr = newSeqTracker(1)
+	feed(tr, func(seq int) bool { return seq <= 2 || (seq >= 50 && seq <= 52) })
+	c0 = tr.check(map[int64]int64{0: 100}, 20).Conns["0"]
+	want = [][2]int64{{0, sentOf(3)}, {sentOf(49), sentOf(53)}}
+	if fmt.Sprint(c0.MissingSentNs) != fmt.Sprint(want) {
+		t.Fatalf("send times of a range at the start: %v, want 0 and the line after it, then %v", c0.MissingSentNs, want[1])
 	}
 
 	// the lines up to the end are lost: nothing arrived after the range
