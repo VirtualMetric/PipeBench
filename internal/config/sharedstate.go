@@ -62,7 +62,8 @@ const (
 	SharedStateActionStoreCalls = "store_calls"
 	// SharedStateActionScaleBacklog stops the receiver of scale_stream, so the
 	// replica that stream's generator sends to keeps a backlog, and reads
-	// /scale on every replica.
+	// /scale on every replica. Every other replica must report that backlog
+	// beyond its own (scale_min_share).
 	SharedStateActionScaleBacklog = "scale_backlog"
 	// SharedStateActionMoveThenKill stops, gracefully, a replica that runs a
 	// placed device and does not lead, so the leader moves the device at once,
@@ -288,7 +289,9 @@ type SharedStateConfig struct {
 	// replica its generator sends to builds a backlog.
 	ScaleStream string `yaml:"scale_stream"`
 	// ScaleMinShare is the share of the loaded replica's own backlog that
-	// /scale must report as the total on every other replica (default 0.5).
+	// /scale must report (default 0.5): as its total on the loaded replica, and
+	// beyond its own backlog on every other replica. The share is rounded up,
+	// and is at least 1.
 	ScaleMinShare float64 `yaml:"scale_min_share"`
 	// StateWriteIntervalSeconds is how often the replica that runs the shared
 	// bus should write the state to the store, when the case sets the
