@@ -409,6 +409,11 @@ type connCheck struct {
 	Missing       int64      `json:"missing"`
 	Extra         int64      `json:"extra"`
 	MissingRanges [][2]int64 `json:"missing_ranges,omitempty"`
+	// MissingSentNs gives, for each missing range, when the generator sent
+	// the last line before it and the first line after it that arrived, in
+	// unix nanos, from the latency samples: 0 where no sampled line was
+	// there. The missing lines were sent between the two.
+	MissingSentNs [][2]int64 `json:"missing_sent_ns,omitempty"`
 }
 
 type seqCheck struct {
@@ -425,6 +430,64 @@ type seqCheck struct {
 	Cut            int64                `json:"cut"`
 	Conns          map[string]connCheck `json:"conns"`
 	UnexpectedConn []string             `json:"unexpected_conns,omitempty"`
+}
+
+// sentAroundMissing fills each conn's MissingSentNs from the latency samples:
+// for each missing range, the send time of the sampled line with the highest
+// SEQ below it, and of the one with the lowest SEQ above it. A line that never
+// arrived has no sample, so the two bound when the missing lines were sent. It
+// reads the samples once, and only when a range is missing. Lock held.
+func (t *seqTracker) sentAroundMissing(conns map[string]connCheck) {
+	type around struct {
+		ranges            [][2]int64
+		beforeSeq, before []int64
+		afterSeq, after   []int64
+	}
+	by := map[int64]*around{}
+	for id, cc := range conns {
+		if len(cc.MissingRanges) == 0 {
+			continue
+		}
+		conn, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			continue
+		}
+		n := len(cc.MissingRanges)
+		a := &around{ranges: cc.MissingRanges, beforeSeq: make([]int64, n), before: make([]int64, n), afterSeq: make([]int64, n), after: make([]int64, n)}
+		for i := range n {
+			a.beforeSeq[i], a.afterSeq[i] = -1, -1
+		}
+		by[conn] = a
+	}
+	if len(by) == 0 {
+		return
+	}
+	for _, s := range t.samples {
+		a := by[s.conn]
+		if a == nil {
+			continue
+		}
+		// the first range that begins after this line
+		i := sort.Search(len(a.ranges), func(i int) bool { return a.ranges[i][0] > s.seq })
+		if i < len(a.ranges) && s.seq > a.beforeSeq[i] {
+			a.beforeSeq[i], a.before[i] = s.seq, s.sent
+		}
+		if i > 0 && s.seq > a.ranges[i-1][1] && (a.afterSeq[i-1] < 0 || s.seq < a.afterSeq[i-1]) {
+			a.afterSeq[i-1], a.after[i-1] = s.seq, s.sent
+		}
+	}
+	for id, cc := range conns {
+		conn, err := strconv.ParseInt(id, 10, 64)
+		if err != nil || by[conn] == nil {
+			continue
+		}
+		a := by[conn]
+		cc.MissingSentNs = make([][2]int64, len(a.ranges))
+		for i := range a.ranges {
+			cc.MissingSentNs[i] = [2]int64{a.before[i], a.after[i]}
+		}
+		conns[id] = cc
+	}
 }
 
 // check compares what arrived with what the generator had acknowledged:
@@ -467,6 +530,7 @@ func (t *seqTracker) check(acked map[int64]int64, maxRanges int) seqCheck {
 		out.Extra += cc.Extra
 		out.Conns[strconv.FormatInt(conn, 10)] = cc
 	}
+	t.sentAroundMissing(out.Conns)
 	for conn, c := range t.conns {
 		if _, ok := acked[conn]; !ok {
 			out.Extra += c.count

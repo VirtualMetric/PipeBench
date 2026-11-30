@@ -1666,7 +1666,7 @@ func (run *ssRun) checkAckedStream(st config.SharedStateStream, genOut string, p
 	}
 	for conn, cc := range check.Conns {
 		if cc.Missing > 0 {
-			fmt.Printf("    conn %s: %d confirmed records missing, first ranges %v\n", conn, cc.Missing, cc.MissingRanges)
+			fmt.Printf("    conn %s: %d confirmed records missing, first ranges %s\n", conn, cc.Missing, describeMissing(cc.MissingRanges, cc.MissingSentNs))
 		}
 	}
 	for _, why := range judgeAckedStream(st, sent, gen.Ack.LinesAcked, check, got) {

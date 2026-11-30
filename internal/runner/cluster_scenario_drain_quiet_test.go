@@ -44,3 +44,22 @@ func TestTheDrainStopsAfterTheCaseQuietTime(t *testing.T) {
 		t.Fatalf("the default quiet time is %v, want 30s", got)
 	}
 }
+
+// The report lists each missing range with when the lines around it were sent, so that a reader can
+// tell which disruption lost them. A side the receiver doesn't know reads "?", and a range it knows
+// nothing of is listed alone.
+func TestTheMissingRangesSayWhenTheLinesAroundThemWereSent(t *testing.T) {
+	at := func(s string) int64 {
+		ts, err := time.Parse("15:04:05.000", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return time.Date(2026, 11, 30, ts.Hour(), ts.Minute(), ts.Second(), ts.Nanosecond(), time.UTC).UnixNano()
+	}
+	got := describeMissing([][2]int64{{40, 44}, {90, 99}, {120, 121}},
+		[][2]int64{{at("10:01:02.250"), at("10:01:02.900")}, {at("10:05:00.000"), 0}})
+	want := "[40 44] sent 10:01:02.250 to 10:01:02.900, [90 99] sent 10:05:00.000 to ?, [120 121]"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

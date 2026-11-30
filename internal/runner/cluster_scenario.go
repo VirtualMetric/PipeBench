@@ -252,6 +252,10 @@ type seqCheckResult struct {
 		Missing       int64      `json:"missing"`
 		Extra         int64      `json:"extra"`
 		MissingRanges [][2]int64 `json:"missing_ranges,omitempty"`
+		// MissingSentNs: for each missing range, when the last line before it
+		// and the first line after it that arrived were sent, in unix nanos
+		// (0: not known)
+		MissingSentNs [][2]int64 `json:"missing_sent_ns,omitempty"`
 	} `json:"conns"`
 }
 
@@ -2780,6 +2784,27 @@ func (sr *scenarioRun) drainReceiver(rc scenarioReceiver, acked map[string]int64
 		deadline, sr.sc.DrainQuietOrDefault(), 2*time.Second)
 }
 
+// describeMissing lists missing ranges of SEQs, each with when the lines around
+// it were sent where the receiver knows it: "[12 40] sent 10:01:02.250 to
+// 10:01:02.900". The missing lines were sent between those two times, so a
+// reader can tell which disruption lost them.
+func describeMissing(ranges, sentNs [][2]int64) string {
+	at := func(ns int64) string {
+		if ns <= 0 {
+			return "?"
+		}
+		return time.Unix(0, ns).UTC().Format("15:04:05.000")
+	}
+	parts := make([]string, len(ranges))
+	for i, r := range ranges {
+		parts[i] = fmt.Sprintf("[%d %d]", r[0], r[1])
+		if i < len(sentNs) && (sentNs[i][0] > 0 || sentNs[i][1] > 0) {
+			parts[i] += fmt.Sprintf(" sent %s to %s", at(sentNs[i][0]), at(sentNs[i][1]))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 // checkReceiver drains one receiver and reads its counts. It waits until
 // every acknowledged line arrived there, or nothing new arrives for the
 // case's quiet time (drain_quiet_seconds, 30 seconds by default), until the
@@ -2810,7 +2835,7 @@ func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64
 	}
 	for conn, cc := range check.Conns {
 		if cc.Missing > 0 {
-			fmt.Printf("    conn %s: missing %d, first ranges %v\n", conn, cc.Missing, cc.MissingRanges)
+			fmt.Printf("    conn %s: missing %d, first ranges %s\n", conn, cc.Missing, describeMissing(cc.MissingRanges, cc.MissingSentNs))
 		}
 	}
 	if check.Duplicates > 0 {
