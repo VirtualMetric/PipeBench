@@ -366,6 +366,9 @@ type scenarioRun struct {
 	disruptionAckedOK bool
 	upAt              time.Time
 	loadStarted       time.Time
+	// stepsEnded is when the last step ended: from then on no step takes a
+	// node down, and a node that stops has stopped by itself (stoppedByItself)
+	stepsEnded time.Time
 
 	steps    []scenarioStepReport
 	events   []scenarioEvent
@@ -623,6 +626,7 @@ func (r *Runner) runClusterScenario(tc *config.TestCase, subject config.Subject)
 			return results.RunResult{}, err
 		}
 	}
+	sr.stepsEnded = time.Now()
 	sr.restoreAtEnd(r.ctx)
 	if sr.loadStarted.IsZero() {
 		sr.notes = append(sr.notes, "no step started the load, so it ran from the end of the steps")
@@ -2617,7 +2621,7 @@ func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, re
 		fmtMs(rep.Leadership.SplitBrainMs), fmtMs(rep.Leadership.StreamSplitMs), fmtMs(rep.Leadership.StreamLeaderlessMs))
 
 	// Verdict.
-	v := scenarioVerdict{reasons: append([]string(nil), sr.failures...)}
+	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedByItself(rounds)...)}
 	ex := sr.sc.Expect
 	if ex.MinAcked > 0 && rep.Acked < ex.MinAcked {
 		v.reasons = append(v.reasons, fmt.Sprintf("only %d lines were acknowledged, fewer than min_acked %d", rep.Acked, ex.MinAcked))
@@ -3096,7 +3100,7 @@ func (sr *scenarioRun) finishWithoutLoad(rep scenarioReport) (scenarioReport, sc
 	rep.HealthTrail = healthTrail(rounds)
 	fmt.Printf("  leadership: %d rounds read, %d leader changes, most self-named leaders at once %d, two-leader time %s\n",
 		rep.Leadership.Rounds, rep.Leadership.LeaderChanges, rep.Leadership.MaxSelfClaimed, fmtMs(rep.Leadership.SplitBrainMs))
-	v := scenarioVerdict{reasons: append([]string(nil), sr.failures...)}
+	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedByItself(rounds)...)}
 	reasons, notes := withoutLoadVerdict(rep, sr.sc.Expect, sr.tc.Correctness.ValidateDedup, metricsErr)
 	v.reasons = append(v.reasons, reasons...)
 	sr.notes = append(sr.notes, notes...)
@@ -3539,6 +3543,35 @@ func arrivalsAfter(tl receiverTimeline, at time.Time) (last time.Time, count int
 		}
 	}
 	return last, count
+}
+
+// stoppedByItself returns a failure for each node that stopped by itself
+// after the last step: a node that is a member, and that no step took down, cut
+// off or paused, whose container a round read after the steps found not
+// running, up to the end of the drain. Before, nothing looked at the nodes
+// after the last step, and a node that stopped by itself, crashed or ran out
+// of memory there passed unseen as long as no confirmed line was lost.
+func (sr *scenarioRun) stoppedByItself(rounds []healthRound) []string {
+	if sr.stepsEnded.IsZero() {
+		return nil
+	}
+	stopped := map[int]bool{}
+	var out []string
+	for _, r := range rounds {
+		if r.At.Before(sr.stepsEnded) {
+			continue
+		}
+		for _, h := range r.Nodes {
+			n := h.Node
+			if !sr.active[n] || sr.down[n] || sr.disconnected[n] || stopped[n] || h.State == "" || h.State == "running" {
+				continue
+			}
+			stopped[n] = true
+			out = append(out, fmt.Sprintf("node %d stopped by itself after the last step: its container was %s at %s, and no step had taken it down",
+				n, h.State, r.At.Format("15:04:05")))
+		}
+	}
+	return out
 }
 
 // healthTrail keeps one line for every round whose state differs from the
