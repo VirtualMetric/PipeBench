@@ -1416,6 +1416,13 @@ func (tc *TestCase) Validate() error {
 	if len(tc.Receivers) > 0 && (tc.Receiver.Mode != "" || tc.Receiver.Listen != "") {
 		return fmt.Errorf("case %q: both `receiver:` and `receivers:` are set — pick one", tc.Name)
 	}
+	// Only the file generator reads file_rotation. Any other mode would ignore
+	// it, and the case would run with no rotation at all.
+	for _, g := range append([]GeneratorConfig{tc.Generator}, tc.Generators...) {
+		if g.FileRotation.Mode != "" && g.Mode != "file" {
+			return fmt.Errorf("case %q: generator.file_rotation works only with the file mode, not %q. The file_ack generator rotates its files through its env: GENERATOR_FILE_ROTATE_MODE and GENERATOR_FILE_ROTATE_EVERY", tc.Name, g.Mode)
+		}
+	}
 	ids := map[string]struct{}{}
 	for i, g := range tc.Generators {
 		if g.ID == "" {

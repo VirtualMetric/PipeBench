@@ -16,9 +16,11 @@ package main
 // its CONN id, as in http_ack, and the harness judges loss and repeats by them in
 // the same way.
 //
-// A write that failed can have written a part of its batch. The worker cuts the
-// file back to where the batch started before it writes the batch again, under
-// the next try, so the file holds no part of a line.
+// A write that failed can have written a part of its batch, which a reader may
+// read at once. The worker never cuts the file back, because a file that shrinks
+// is a truncated file to a reader. It writes the rest of the batch first when the
+// batch comes again, under the next try, so the file only grows and holds each
+// line once.
 //
 // GENERATOR_FILE_ROTATE_EVERY, a duration, rotates each worker's file that often,
 // between two batches, as logrotate does:
@@ -30,7 +32,8 @@ package main
 //     it from its start.
 //
 // The generator removes no rotated file, so a reader that reads every one of them
-// misses no line. A worker writes nothing while it rotates its file, so a
+// misses no line. It logs each rotation, and its summary counts them: a run that
+// was asked to rotate and rotated nothing fails. A worker writes nothing while it rotates its file, so a
 // rotation loses no line. With logrotate's copytruncate, a line that the program
 // writes between the copy and the truncate is lost.
 
@@ -40,6 +43,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,12 +51,33 @@ import (
 // that fails part-way in its place.
 var writeFileAck = func(f *os.File, lines []byte) (int, error) { return f.Write(lines) }
 
+// openFileAckPath opens a worker's file to append to. A test puts an open that
+// fails in its place.
+var openFileAckPath = func(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+}
+
+// fileAckRotations counts the rotations of every file of this run, and
+// fileAckRotationAsked says that the run was asked to rotate its files. The
+// summary reports both, and the harness fails a run that was asked to rotate and
+// rotated nothing, as after a misspelt setting.
+var (
+	fileAckRotations     atomic.Int64
+	fileAckRotationAsked atomic.Bool
+)
+
 // fileAckFile is the file of one file_ack worker.
 type fileAckFile struct {
 	path string
-	f    *os.File
-	// size is how many bytes the file holds: where the next batch starts
-	size int64
+	// f is the file, open to append to, or nil when a rotation could not open
+	// the new file: the next write opens it
+	f *os.File
+
+	// rest is the part of a batch that a failed write did not write, which the
+	// worker writes before anything else (write), and seq the batch's first
+	// line number
+	rest []byte
+	seq  string
 
 	// mode and every say how the file is rotated, and next when it is next
 	mode  string
@@ -70,14 +95,19 @@ func fileAckPath(target string, conn int) string {
 }
 
 // fileAckRotation is how file_ack rotates its files: the mode, and how often. An
-// every of 0 rotates nothing.
+// every of 0 rotates nothing. A mode without an interval is refused: the files
+// would never rotate, and a case that asked for it would pass without one.
 func fileAckRotation() (mode string, every time.Duration, err error) {
+	asked := strings.TrimSpace(os.Getenv("GENERATOR_FILE_ROTATE_MODE"))
 	mode = strings.ToLower(getEnv("GENERATOR_FILE_ROTATE_MODE", "create"))
 	if mode != "create" && mode != "copytruncate" {
 		return "", 0, fmt.Errorf("GENERATOR_FILE_ROTATE_MODE must be create or copytruncate, got %q", mode)
 	}
 	value := strings.TrimSpace(os.Getenv("GENERATOR_FILE_ROTATE_EVERY"))
 	if value == "" {
+		if asked != "" {
+			return "", 0, fmt.Errorf("GENERATOR_FILE_ROTATE_MODE is %q, but GENERATOR_FILE_ROTATE_EVERY is not set, so the files would never rotate", asked)
+		}
 		return mode, 0, nil
 	}
 	every, err = time.ParseDuration(value)
@@ -95,11 +125,13 @@ func appendToFiles(cfg config, slots []*ackSlot) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("file_ack: %w", err)
 	}
+	fileAckRotations.Store(0)
+	fileAckRotationAsked.Store(every > 0)
 
 	files := make([]*fileAckFile, 0, len(slots))
 	closeAll := func() {
 		for _, file := range files {
-			_ = file.f.Close()
+			file.close()
 		}
 	}
 	for _, slot := range slots {
@@ -133,30 +165,68 @@ func openFileAck(path, mode string, every time.Duration) (*fileAckFile, error) {
 
 // open opens the file at its path to append to.
 func (w *fileAckFile) open() error {
-	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := openFileAckPath(w.path)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", w.path, err)
 	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("stat %s: %w", w.path, err)
-	}
-	w.f, w.size = f, info.Size()
+	w.f = f
 
 	return nil
 }
 
+// close writes the rest of a batch that a failed write left, so that the file
+// ends with a whole line, and closes the file. Those lines were not counted: the
+// run ended before their batch was acknowledged.
+func (w *fileAckFile) close() {
+	if w.f == nil {
+		return
+	}
+	if len(w.rest) > 0 {
+		_, _ = writeFileAck(w.f, w.rest)
+		w.rest = nil
+	}
+	_ = w.f.Close()
+	w.f = nil
+}
+
 // write appends the lines of body to the file, and answers 200 once the file
 // holds them, as a post that was answered 2xx. It answers the error otherwise,
-// which the generator does not count, after it cut the file back to where body
-// started. A rotation that is due comes first.
+// which the generator does not count, and the generator sends the batch again
+// under the next try.
+//
+// A write that fails part-way is not cut back: a reader may have read the lines
+// that it wrote, and a file that shrinks is a truncated file to a reader, which
+// reads it again from its start. The worker keeps the part that it did not write,
+// and writes it first when the batch comes again, so the file only grows, and
+// holds each line of the batch once, under the try mark of its first write. The
+// batch that comes again is the same lines under the next try mark, so only its
+// first line number is checked. A rotation that is due waits until the batch is
+// whole, and a file that a rotation could not open is opened first.
 func (w *fileAckFile) write(body []byte) (int, error) {
+	if w.f == nil {
+		if err := w.open(); err != nil {
+			return 0, err
+		}
+	}
+
+	if len(w.rest) > 0 {
+		if seq := ackLineSeq(body); seq != w.seq {
+			return 0, fmt.Errorf("write %s: the batch of line %s came while the rest of the batch of line %s waits to be written", w.path, seq, w.seq)
+		}
+		n, err := writeFileAck(w.f, w.rest)
+		w.rest = w.rest[n:]
+		if err != nil {
+			return 0, fmt.Errorf("write %s: %w", w.path, err)
+		}
+		w.rest = nil
+
+		return 200, nil
+	}
+
 	if w.every > 0 && !time.Now().Before(w.next) {
 		if err := w.rotate(); err != nil {
 			return 0, err
 		}
-		w.next = time.Now().Add(w.every)
 	}
 
 	lines := body
@@ -165,22 +235,30 @@ func (w *fileAckFile) write(body []byte) (int, error) {
 	}
 	n, err := writeFileAck(w.f, lines)
 	if err != nil {
-		// By its path: Windows does not truncate through a handle opened to
-		// append, as the tests run there
 		if n > 0 {
-			if cut := os.Truncate(w.path, w.size); cut != nil {
-				return 0, fmt.Errorf("write %s: %w, and can not cut the file back: %w", w.path, err, cut)
-			}
+			w.rest = append([]byte(nil), lines[n:]...)
+			w.seq = ackLineSeq(body)
 		}
 		return 0, fmt.Errorf("write %s: %w", w.path, err)
 	}
-	w.size += int64(n)
 
 	return 200, nil
 }
 
-// rotate rotates the file by its mode, to <file>.<n>. A rotation that fails
-// leaves the file as it was, and the next write tries it again.
+// ackLineSeq is the line number of the first line of an ack batch, or "".
+func ackLineSeq(body []byte) string {
+	m := ackLinePosition.FindSubmatch(body)
+	if m == nil {
+		return ""
+	}
+
+	return string(m[2])
+}
+
+// rotate rotates the file by its mode, to <file>.<n>, and says so. A rotation that
+// fails leaves the file as it was, and the next write tries the rotation again. A
+// create rotation that renamed the file and could not open the new one leaves no
+// file open, and the next write opens it.
 func (w *fileAckFile) rotate() error {
 	rotated := fmt.Sprintf("%s.%d", w.path, w.rotations+1)
 
@@ -195,8 +273,7 @@ func (w *fileAckFile) rotate() error {
 			_ = os.Remove(rotated)
 			return fmt.Errorf("rotate %s: truncate: %w", w.path, err)
 		}
-		w.size = 0
-		w.rotations++
+		w.rotated(rotated)
 
 		return nil
 	}
@@ -204,13 +281,26 @@ func (w *fileAckFile) rotate() error {
 	if err := w.f.Close(); err != nil {
 		return fmt.Errorf("rotate %s: close: %w", w.path, err)
 	}
+	w.f = nil
 	if err := os.Rename(w.path, rotated); err != nil {
 		// The file stays where it was, open again to append to
 		return errors.Join(fmt.Errorf("rotate %s: %w", w.path, err), w.open())
 	}
-	w.rotations++
+	w.rotated(rotated)
 
 	return w.open()
+}
+
+// rotated counts a rotation of the file to path, says so, and sets when the file
+// is next rotated. A rotation that failed before it moved the file sets nothing,
+// so the next write tries it again. One that moved the file and could not open
+// the new one is done: the next write opens the file, and does not rotate the
+// empty file again.
+func (w *fileAckFile) rotated(path string) {
+	w.next = time.Now().Add(w.every)
+	w.rotations++
+	fileAckRotations.Add(1)
+	fmt.Fprintf(os.Stderr, "file_ack: rotated %s to %s (%s)\n", w.path, path, w.mode)
 }
 
 // copyFile copies the file at from to a new file at to.

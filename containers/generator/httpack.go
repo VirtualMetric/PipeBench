@@ -71,6 +71,11 @@ type ackResult struct {
 	// maxTryMark (kinesisack.go, s3ack.go). The receivers would count those copies as the subject's
 	// repeats, so the harness fails a run that has any.
 	UntoldResends int64 `json:"untold_resends,omitempty"`
+	// Rotations is how many times file_ack rotated its files, and RotationAsked
+	// says that the run was asked to rotate them (fileack.go). The harness fails
+	// a run that was asked to and rotated nothing.
+	Rotations     int64 `json:"rotations,omitempty"`
+	RotationAsked bool  `json:"rotation_asked,omitempty"`
 }
 
 // lastAckResult carries the http_ack summary from runHTTPAck to main, which
@@ -481,6 +486,9 @@ func runHTTPAck(cfg config, clock *sendClock) (int64, int64, error) {
 		res.UntoldResends = kinesisUntoldResends.Load()
 	case "s3_ack":
 		res.UntoldResends = s3UntoldResends.Load()
+	case "file_ack":
+		res.Rotations = fileAckRotations.Load()
+		res.RotationAsked = fileAckRotationAsked.Load()
 	}
 	lastAckResult = res
 	return res.LinesAcked, stats.ackedB.Load(), nil

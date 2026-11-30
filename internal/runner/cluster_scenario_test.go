@@ -361,6 +361,25 @@ func TestARunWhoseGeneratorMayHavePutLinesTwiceUnderOneTryFails(t *testing.T) {
 	}
 }
 
+// A file_ack generator that was asked to rotate its files and rotated none, as
+// after a misspelt setting, fails the run: the case would judge the subject
+// without the rotations it is about. A run that rotated, or was not asked to,
+// passes on.
+func TestARunWhoseGeneratorWasAskedToRotateAndRotatedNoneFails(t *testing.T) {
+	g := parseGeneratorAck(`{"lines_sent": 30, "ack": {"lines_acked": 30, "rotation_asked": true}}`)
+	if why := noRotationFailure(g); !strings.Contains(why, "rotated none") {
+		t.Fatalf("noRotationFailure = %q", why)
+	}
+	for _, summary := range []string{
+		`{"lines_sent": 30, "ack": {"lines_acked": 30, "rotation_asked": true, "rotations": 3}}`,
+		`{"lines_sent": 30, "ack": {"lines_acked": 30}}`,
+	} {
+		if why := noRotationFailure(parseGeneratorAck(summary)); why != "" {
+			t.Fatalf("%s failed: %q", summary, why)
+		}
+	}
+}
+
 func TestProgressLineMatches(t *testing.T) {
 	line := `PROGRESS t_ms=1792775180000 acked=12340 unacked=0 requests=1300 failures=6 failovers=6 pending=10 last_ack_ns=1792775179999000000 last_error="x"`
 	m := progressRE.FindStringSubmatch(line)
