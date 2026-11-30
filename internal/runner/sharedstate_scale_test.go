@@ -18,6 +18,12 @@ func TestScaleWantRoundsUpAndIsAtLeastOne(t *testing.T) {
 		{local: 20, share: 1, want: 20},
 		{local: 6, share: 0.5, want: 3},
 		{local: 0, share: 0.5, want: 1},
+		// The product in floating point is a hair above a whole number
+		{local: 100, share: 0.07, want: 7},
+		{local: 10, share: 1.1, want: 11},
+		// A real fraction still rounds up
+		{local: 3, share: 1.1, want: 4},
+		{local: 1000000, share: 0.0000015, want: 2},
 	} {
 		if got := scaleWant(c.local, c.share); got != c.want {
 			t.Errorf("scaleWant(%d, %v) = %d, want %d", c.local, c.share, got, c.want)
@@ -79,4 +85,26 @@ func scaleAnswer(total, local int64) ssScale {
 	var s ssScale
 	s.Backlog.Total, s.Backlog.Local = total, local
 	return s
+}
+
+// What a replica reports beyond its own backlog comes from one answer: its
+// total less its own backlog in that answer. A high total from one read and a
+// high own backlog from another would make a replica that reported the set
+// look short.
+func TestScaleBeyondComesFromASingleAnswer(t *testing.T) {
+	var sh scaleShare
+	for _, s := range []ssScale{scaleAnswer(25, 20), scaleAnswer(30, 4)} {
+		sh = sh.with(s)
+	}
+	if sh.Total != 30 || sh.Local != 20 || sh.Beyond != 26 {
+		t.Fatalf("share = %+v, want the highest total 30, the highest own backlog 20, and 26 beyond, from the second answer", sh)
+	}
+
+	shares := map[string]scaleShare{
+		"subject-1": sh,
+		"subject-2": scaleShare{}.with(scaleAnswer(24, 20)),
+	}
+	if out := scaleShortfalls("subject-2", scaleWant(20, 1), shares); len(out) != 0 {
+		t.Fatalf("shortfalls = %q, want none: subject-1 reported 26 beyond its own backlog in one answer", out)
+	}
 }

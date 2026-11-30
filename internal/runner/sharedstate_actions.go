@@ -1754,8 +1754,13 @@ func (sh scaleShare) with(s ssScale) scaleShare {
 // replica's own backlog local: the share of it, rounded up, and at least 1.
 // Rounded down, the share of a small backlog was 0, and every replica passed
 // whatever it reported.
+//
+// The product is made a hair smaller before it is rounded up. In floating
+// point, 100 × 0.07 is 7.000000000000001 and 10 × 1.1 is 11.000000000000002,
+// which rounded up asked for 8 and 12. A real fraction of a record is far
+// larger than the hair, so it still rounds up.
 func scaleWant(local int64, share float64) int64 {
-	return max(1, int64(math.Ceil(float64(local)*share)))
+	return max(1, int64(math.Ceil(float64(local)*share*(1-1e-12))))
 }
 
 // scaleShortfalls answers why each replica that reports too little falls
