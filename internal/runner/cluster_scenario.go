@@ -2667,6 +2667,7 @@ func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, re
 		}
 		v.reasons = append(v.reasons, oneReceiverRepeatVerdict(recvResults, ex)...)
 	}
+	v.reasons = append(v.reasons, unparsedVerdict(recvResults, ex.MaxUnparsed)...)
 	if ex.MaxSplitBrainMs != nil && rep.Leadership.SplitBrainMs > *ex.MaxSplitBrainMs {
 		v.reasons = append(v.reasons, fmt.Sprintf("two nodes named themselves the leader for %s (max_split_brain_ms %d)",
 			fmtMs(rep.Leadership.SplitBrainMs), *ex.MaxSplitBrainMs))
@@ -2954,6 +2955,31 @@ func mostRepeats(rep scenarioReport) (repeats, resends int64, marked bool) {
 		marked = true
 	}
 	return repeats, resends, marked
+}
+
+// unparsedVerdict judges the lines that reached each receiver without a line
+// number that it could read (seqCheckResult.Unparsed). Such a line arrived cut in
+// two or garbled, and the piece that starts with the number counts as the line,
+// so the loss and repeat checks pass it. The limit is max_unparsed, and 0 when
+// the case does not set it. A receiver that never answered the sequence check
+// has no count to judge.
+func unparsedVerdict(recvResults []receiverResult, maxUnparsed *int64) []string {
+	limit := int64(0)
+	if maxUnparsed != nil {
+		limit = *maxUnparsed
+	}
+	var reasons []string
+	for _, r := range recvResults {
+		if r.SeqCheck == nil || r.SeqCheck.Unparsed <= limit {
+			continue
+		}
+		at := "the receiver"
+		if r.ID != "" {
+			at = "receiver " + r.ID
+		}
+		reasons = append(reasons, fmt.Sprintf("%d lines reached %s without a line number that it could read, so they arrived cut in two or garbled (max_unparsed %d)", r.SeqCheck.Unparsed, at, limit))
+	}
+	return reasons
 }
 
 // oneReceiverRepeatVerdict judges max_repeats and min_repeats in a case with one

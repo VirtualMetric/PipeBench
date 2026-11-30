@@ -676,6 +676,18 @@ func TestValidateClusterScenarioRefuseAndRandomSleep(t *testing.T) {
 	}
 }
 
+func TestValidateRefusesANegativeMaxUnparsed(t *testing.T) {
+	tc := validScenarioCase()
+	tc.Cluster.Scenario.Expect.MaxUnparsed = int64p(-1)
+	if err := tc.Validate(); err == nil || !strings.Contains(err.Error(), "max_unparsed") {
+		t.Fatalf("Validate took a negative max_unparsed: %v", err)
+	}
+	tc.Cluster.Scenario.Expect.MaxUnparsed = int64p(0)
+	if err := tc.Validate(); err != nil {
+		t.Fatalf("Validate refused max_unparsed 0: %v", err)
+	}
+}
+
 func TestValidateMaxRepeatsNeedsMarkedTries(t *testing.T) {
 	marked := func(maxRepeats *int64, mark string) *TestCase {
 		tc := validScenarioCase()

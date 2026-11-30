@@ -247,6 +247,13 @@ type ScenarioExpect struct {
 	// because it got no answer, so it needs a generator that marks its tries
 	// (http_ack with GENERATOR_MARK_TRIES).
 	MaxRepeats *int64 `yaml:"max_repeats"`
+	// MaxUnparsed is how many lines may reach a receiver without a line number
+	// that it can read, at each receiver when there are several. Such a line
+	// arrived cut in two or garbled: the receiver counts the piece that starts
+	// with the number as the line, and the rest here, so the run would
+	// otherwise pass. It is 0 when the case does not set it. A case whose
+	// subject sends lines of its own beside the generator's sets how many.
+	MaxUnparsed *int64 `yaml:"max_unparsed"`
 	// MinRepeats is the fewest lines that the subject must deliver more than
 	// once, at each receiver when there are several, counted as MaxRepeats
 	// counts them. A control case that shows the repeats a setting stops fails
@@ -1010,6 +1017,9 @@ func (tc *TestCase) validateClusterScenario() error {
 	}
 	if err := tc.validateMaxRepeats(sc.Expect); err != nil {
 		return fmt.Errorf("case %q: %w", tc.Name, err)
+	}
+	if sc.Expect.MaxUnparsed != nil && *sc.Expect.MaxUnparsed < 0 {
+		return fmt.Errorf("case %q: expect.max_unparsed must be 0 or more, got %d", tc.Name, *sc.Expect.MaxUnparsed)
 	}
 	if sc.Expect.MaxStreamLeaderlessMs != nil && *sc.Expect.MaxStreamLeaderlessMs < 0 {
 		return fmt.Errorf("case %q: expect.max_stream_leaderless_ms must not be negative, got %d", tc.Name, *sc.Expect.MaxStreamLeaderlessMs)

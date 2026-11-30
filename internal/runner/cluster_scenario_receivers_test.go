@@ -397,6 +397,27 @@ func TestRepeatVerdictJudgesTheFewestRepeats(t *testing.T) {
 // TestOneReceiverRepeatVerdictJudgesTheFloor checks the verdict of a case with one
 // receiver, as the control case of a setting is: its min_repeats is judged, and
 // a case with several receivers is left to receiverVerdict.
+// A line cut in two passes the loss and repeat checks, because the piece that
+// starts with its number counts as the line. The rest reaches the receiver
+// without a number, and fails the run unless the case allows that many.
+func TestUnparsedVerdictFailsALineCutInTwo(t *testing.T) {
+	whole := receiverResult{Checked: true, SeqCheck: &seqCheckResult{}}
+	cut := receiverResult{ID: "archive", Checked: true, SeqCheck: &seqCheckResult{Unparsed: 2}}
+	if got := unparsedVerdict([]receiverResult{whole}, nil); len(got) != 0 {
+		t.Fatalf("no line arrived without a number: %q", got)
+	}
+	if got := unparsedVerdict([]receiverResult{whole, cut}, nil); len(got) != 1 || !strings.Contains(got[0], "2 lines reached receiver archive") || !strings.Contains(got[0], "max_unparsed 0") {
+		t.Fatalf("two lines without a number pass a case that sets no limit: %q", got)
+	}
+	two := int64(2)
+	if got := unparsedVerdict([]receiverResult{cut}, &two); len(got) != 0 {
+		t.Fatalf("a case that allows two lines without a number fails on two: %q", got)
+	}
+	if got := unparsedVerdict([]receiverResult{{Checked: false}}, nil); len(got) != 0 {
+		t.Fatalf("a receiver that never answered has no count to judge: %q", got)
+	}
+}
+
 func TestOneReceiverRepeatVerdictJudgesTheFloor(t *testing.T) {
 	floor := int64(5000)
 	none := receiverResult{Checked: true, Duplicates: 0, TriesMarked: true}
