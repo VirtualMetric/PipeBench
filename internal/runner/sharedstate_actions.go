@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"os/exec"
 	"regexp"
@@ -1674,23 +1675,24 @@ func (run *ssRun) scaleBacklog() {
 	// Each replica publishes its sample every few seconds, and the replicas
 	// read each other's at different moments, so one round of answers can
 	// catch a replica a sample behind. The driver asks every replica every 5
-	// seconds for up to 30, and keeps each replica's highest total and the
-	// loaded replica's highest own backlog. A replica whose total never
-	// reaches its share of that backlog reports only itself.
+	// seconds for up to 30, and keeps, for each replica, its highest total, its
+	// highest own backlog and the most it reported beyond its own backlog in one
+	// answer (scaleShortfalls).
+	loadedName := run.replica(loaded).Service
 	last := map[string]ssScale{}
-	highest := map[string]int64{}
-	var loadedLocal int64
-	met := func() bool {
-		want := int64(float64(loadedLocal) * run.ss.ScaleMinShareOrDefault())
-		if loadedLocal <= 0 || len(highest) == 0 {
-			return false
-		}
+	shares := map[string]scaleShare{}
+	running := func() map[string]scaleShare {
+		out := map[string]scaleShare{}
 		for _, rep := range run.replicas {
-			if run.running[rep.N] && highest[rep.Service] < want {
-				return false
+			if run.running[rep.N] {
+				out[rep.Service] = shares[rep.Service]
 			}
 		}
-		return true
+		return out
+	}
+	want := func() int64 { return scaleWant(shares[loadedName].Local, run.ss.ScaleMinShareOrDefault()) }
+	met := func() bool {
+		return shares[loadedName].Local > 0 && len(scaleShortfalls(loadedName, want(), running())) == 0
 	}
 	deadline := earliest(time.Now().Add(30*time.Second), run.deadline)
 	for {
@@ -1704,30 +1706,79 @@ func (run *ssRun) scaleBacklog() {
 				continue
 			}
 			last[rep.Service] = s
-			highest[rep.Service] = max(highest[rep.Service], s.Backlog.Total)
-			if rep.N == loaded {
-				loadedLocal = max(loadedLocal, s.Backlog.Local)
-			}
+			shares[rep.Service] = shares[rep.Service].with(s)
 		}
 		if met() || time.Now().After(deadline) || sleepCtx(run.r.ctx, 5*time.Second) != nil {
 			break
 		}
 	}
-	run.measures["scale"] = map[string]any{"last": last, "highest_total": highest, "loaded_local": loadedLocal}
-	for name, s := range last {
-		fmt.Printf("    /scale %s: backlog total %d (highest %d), local %d, unacked %d, members %d, coordination %q, pressure %d\n",
-			name, s.Backlog.Total, highest[name], s.Backlog.Local, s.Backlog.Unacked, s.Members, s.Coordination, s.Pressure)
+	loadedLocal := shares[loadedName].Local
+	highest := map[string]int64{}
+	for name, sh := range shares {
+		highest[name] = sh.Total
+	}
+	run.measures["scale"] = map[string]any{"last": last, "highest_total": highest, "loaded_local": loadedLocal, "highest": shares, "wanted": want()}
+	for _, name := range slices.Sorted(maps.Keys(last)) {
+		s, sh := last[name], shares[name]
+		fmt.Printf("    /scale %s: backlog total %d (highest %d), local %d (highest %d), beyond its own %d (highest %d), unacked %d, members %d, coordination %q, pressure %d\n",
+			name, s.Backlog.Total, sh.Total, s.Backlog.Local, sh.Local, s.Backlog.Total-s.Backlog.Local, sh.Beyond, s.Backlog.Unacked, s.Members, s.Coordination, s.Pressure)
 	}
 	if loadedLocal <= 0 {
-		run.fail("scale_backlog: %s reports no backlog of its own after its receiver was paused for %s", run.replica(loaded).Service, pause)
+		run.fail("scale_backlog: %s reports no backlog of its own after its receiver was paused for %s", loadedName, pause)
 		return
 	}
-	want := int64(float64(loadedLocal) * run.ss.ScaleMinShareOrDefault())
-	for _, rep := range run.replicas {
-		if run.running[rep.N] && highest[rep.Service] < want {
-			run.fail("/scale on %s never reported more than %d; the replica set held up to %d (%s's own)", rep.Service, highest[rep.Service], loadedLocal, run.replica(loaded).Service)
+	for _, why := range scaleShortfalls(loadedName, want(), running()) {
+		run.fail("%s", why)
+	}
+}
+
+// scaleShare is what one replica reported on /scale over the reads of
+// scale_backlog: its highest total, its highest own backlog, and the most it
+// reported beyond its own backlog in one answer.
+type scaleShare struct {
+	Total  int64 `json:"total"`
+	Local  int64 `json:"local"`
+	Beyond int64 `json:"beyond"`
+}
+
+// with adds one answer of /scale.
+func (sh scaleShare) with(s ssScale) scaleShare {
+	return scaleShare{
+		Total:  max(sh.Total, s.Backlog.Total),
+		Local:  max(sh.Local, s.Backlog.Local),
+		Beyond: max(sh.Beyond, s.Backlog.Total-s.Backlog.Local),
+	}
+}
+
+// scaleWant is the backlog that every replica must report for the loaded
+// replica's own backlog local: the share of it, rounded up, and at least 1.
+// Rounded down, the share of a small backlog was 0, and every replica passed
+// whatever it reported.
+func scaleWant(local int64, share float64) int64 {
+	return max(1, int64(math.Ceil(float64(local)*share)))
+}
+
+// scaleShortfalls answers why each replica that reports too little falls
+// short, in the order of their names. The loaded replica's total must reach
+// want. Every other replica must report want beyond its own backlog: the part
+// of its total that the other replicas hold. A replica that reports only its
+// own backlog reports nothing beyond it, however much it holds itself. Judged
+// by its total, it passed as soon as it held a backlog of its own, which it
+// does once it runs some of the loaded replica's records.
+func scaleShortfalls(loaded string, want int64, shares map[string]scaleShare) []string {
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(shares)) {
+		sh := shares[name]
+		switch {
+		case name == loaded && sh.Total < want:
+			out = append(out, fmt.Sprintf("/scale on %s never reported a total of more than %d; it held up to %d of its own, and %d is wanted",
+				name, sh.Total, sh.Local, want))
+		case name != loaded && sh.Beyond < want:
+			out = append(out, fmt.Sprintf("/scale on %s never reported more than %d beyond its own backlog; %s held up to %d, and %d is wanted",
+				name, sh.Beyond, loaded, shares[loaded].Local, want))
 		}
 	}
+	return out
 }
 
 // SharedStateStreamRef names a stream's ends.
