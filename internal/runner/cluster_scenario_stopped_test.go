@@ -13,7 +13,9 @@ import (
 // member, and a round that could not read the container's state are not counted. Before, nothing
 // looked at the nodes after the last step.
 func TestANodeThatStopsByItselfAfterTheLastStepFailsTheRun(t *testing.T) {
-	end := time.Now()
+	// The rounds' times are in a zone three hours from UTC, so the check of the time below fails a
+	// line that prints a round's own time also on a machine whose clock is set to UTC
+	end := time.Now().In(time.FixedZone("UTC+3", 3*60*60))
 	round := func(at time.Time, states ...string) healthRound {
 		r := healthRound{At: at}
 		for i, st := range states {

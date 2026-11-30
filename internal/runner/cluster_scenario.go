@@ -3770,8 +3770,8 @@ var dockerCmd = func(ctx context.Context, timeout time.Duration, args ...string)
 }
 
 // containerID returns a container's full id, or "" when docker cannot inspect
-// it.
-func containerID(ctx context.Context, container string) string {
+// it. Tests replace it.
+var containerID = func(ctx context.Context, container string) string {
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(cctx, "docker", "inspect", "-f", "{{.Id}}", container).Output()
