@@ -238,7 +238,7 @@ func TestAKillWithWaitCopyOutReadsOnlyTheRoundsOfItsWait(t *testing.T) {
 // the in-sync set, and a member that restarted by itself can hold a copy that is still catching up.
 func TestTheCopyOutWatchWantsTwoCurrentRoundsInARow(t *testing.T) {
 	cur := copyOutState{counts: true, current: []string{"S"}}
-	out := copyOutState{counts: true, out: "S", peers: []string{"3"}}
+	out := copyOutState{counts: true, outs: []copyOutStream{{name: "S", peers: []string{"3"}}}}
 	none := copyOutState{}
 	behind := copyOutState{counts: true}
 	for _, c := range []struct {
@@ -318,7 +318,7 @@ func TestACopyOutRoundCountsOnlyWhileNothingElseIsWrong(t *testing.T) {
 			if st.counts != c.counts {
 				t.Fatalf("the round counts %v, want %v (faults in force: %v)", st.counts, c.counts, sr.faultsInForce(r.At))
 			}
-			if c.counts && st.out != "VM_INTAKE_2" {
+			if c.counts && (len(st.outs) != 1 || st.outs[0].name != "VM_INTAKE_2") {
 				t.Fatalf("a round that counts did not find node 2's stream out: %+v", st)
 			}
 		})
@@ -356,8 +356,8 @@ func TestACopyOutRoundFindsOnlyACopyOutOfTheSet(t *testing.T) {
 			if got := len(st.current) == 1; got != c.current {
 				t.Fatalf("current %v, want %v", st.current, c.current)
 			}
-			if got := st.out == "S"; got != c.out {
-				t.Fatalf("out %q, want out %v", st.out, c.out)
+			if got := len(st.outs) == 1 && st.outs[0].name == "S"; got != c.out {
+				t.Fatalf("out %v, want out %v", st.outs, c.out)
 			}
 		})
 	}
@@ -445,4 +445,58 @@ func TestTheStepsThatInjectFaultsKeepThemInForce(t *testing.T) {
 	inForce("the receiver refuses")
 	time.Sleep(400 * time.Millisecond)
 	inForce()
+}
+
+// After a re-read of the node finds its stream current again, the wait starts every stream again
+// (copyOutWatch.reset): the stream must be found current in two rounds in a row once more before a
+// round that finds it out counts. Here the rounds say out from 1.5 s on and never current again,
+// and the node says current at the first re-read. Without the reset, the next round, still out,
+// counted at once, and the step killed on a find that the node had just contradicted.
+func TestAKillWithWaitCopyOutStartsAgainAfterTheNodeSaysCurrent(t *testing.T) {
+	current := nodeHealth{Node: 2, Name: "2", Reachable: true, Copies: map[string]streamCopies{
+		"VM_INTAKE_2": {Leader: "2", Desired: 2, Actual: 2},
+	}}
+	out := nodeHealth{Node: 2, Name: "2", Reachable: true, Copies: map[string]streamCopies{
+		"VM_INTAKE_2": {Leader: "2", Desired: 2, Actual: 2, Offline: 1, OfflinePeers: []string{"3"}},
+	}}
+	sent := killsSent(t)
+	sr := copiesRun(feedRounds(t, copyOutRounds(1500*time.Millisecond, copyOut(2, "3"))))
+	reads := 0
+	sr.victimHealth = func(int) nodeHealth {
+		reads++
+		if reads == 1 {
+			return current
+		}
+		return out
+	}
+	detail := killWaiting(t, sr, "4s")
+	if !strings.Contains(detail, "after 4s, in which no stream it leads") || sr.copyOutFound != 0 || reads != 1 || len(sent()) != 1 {
+		t.Fatalf("detail %q, %d finds, %d reads of the node, kills %v; want one read, no find, and the kill at the end of the wait", detail, sr.copyOutFound, reads, sent())
+	}
+}
+
+// A round names every stream that the node leads with no current copy but its own, and the kill's
+// detail names each of them with the copies that its leader listed as out. Before, the round kept the
+// first one in name order alone, so a KV bucket that sorted first hid an intake partition that was
+// out at the same moment.
+func TestAKillWithWaitCopyOutNamesEveryStreamThatIsOut(t *testing.T) {
+	kv := func(r *healthRound) {
+		r.Nodes[1].Copies["KV_state"] = streamCopies{Leader: r.Nodes[1].Name, Desired: 2, Actual: 2}
+	}
+	kvOut := func(r *healthRound) {
+		copyOut(2, "3")(r)
+		r.Nodes[1].Copies["KV_state"] = streamCopies{Leader: r.Nodes[1].Name, Desired: 2, Actual: 2, Offline: 1, OfflinePeers: []string{"1"}}
+	}
+	sent := killsSent(t)
+	sr := copiesRun(feedRounds(t, copyOutRounds(1500*time.Millisecond, kvOut, kv)))
+	sr.victimHealth = func(int) nodeHealth {
+		r := twoCopiesEach()
+		kvOut(&r)
+		return r.Nodes[1]
+	}
+	detail := killWaiting(t, sr, "8s")
+	want := "when streams KV_state, VM_INTAKE_2 had no current copy but their own"
+	if !strings.Contains(detail, want) || !strings.Contains(detail, "(the other copies: KV_state: 1; VM_INTAKE_2: 3)") || len(sent()) != 1 {
+		t.Fatalf("detail %q, kills %v; want %q and each stream's other copies", detail, sent(), want)
+	}
 }

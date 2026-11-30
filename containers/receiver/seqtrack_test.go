@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -496,5 +497,59 @@ func TestDuplicatesWithoutTheSettingSayWhatTheySaidBefore(t *testing.T) {
 		if strings.Contains(string(b), `"`+key+`"`) {
 			t.Errorf("/duplicates names %q without the setting: %s", key, b)
 		}
+	}
+}
+
+// Each missing range carries when the generator sent the last line before it and the first line
+// after it that arrived, so that a reader can tell which disruption lost the lines: they were sent
+// between the two. Where every line is sampled, those are the lines right beside the range. Where
+// only some are, they are the nearest sampled ones, and a range with no sampled line on one side
+// has 0 there. The lines arrive in a shuffled order, as lines from several nodes do, so the nearest
+// line on each side must be found by its SEQ, not by when it arrived.
+func TestEachMissingRangeCarriesTheSendTimesAroundIt(t *testing.T) {
+	base := time.Now().Add(-time.Minute).UnixNano()
+	sentOf := func(seq int) int64 { return base + int64(seq)*int64(time.Millisecond) }
+	rng := rand.New(rand.NewPCG(1, 2))
+	feed := func(tr *seqTracker, lost func(seq int) bool) {
+		for _, seq := range rng.Perm(100) {
+			if !lost(seq) {
+				tr.record([]byte(fmt.Sprintf("CONN=0 SEQ=%d TS=%d pad", seq, sentOf(seq))), time.Now().UnixNano())
+			}
+		}
+	}
+	twoGaps := func(seq int) bool { return (seq >= 40 && seq <= 44) || (seq >= 70 && seq <= 71) }
+
+	tr := newSeqTracker(1)
+	feed(tr, twoGaps)
+	c0 := tr.check(map[int64]int64{0: 100}, 20).Conns["0"]
+	want := [][2]int64{{sentOf(39), sentOf(45)}, {sentOf(69), sentOf(72)}}
+	if fmt.Sprint(c0.MissingSentNs) != fmt.Sprint(want) {
+		t.Fatalf("send times around %v: %v, want %v", c0.MissingRanges, c0.MissingSentNs, want)
+	}
+
+	// every 10th line sampled: the nearest sampled lines, 30 and 50, then 60 and 80
+	tr = newSeqTracker(10)
+	feed(tr, twoGaps)
+	c0 = tr.check(map[int64]int64{0: 100}, 20).Conns["0"]
+	want = [][2]int64{{sentOf(30), sentOf(50)}, {sentOf(60), sentOf(80)}}
+	if fmt.Sprint(c0.MissingSentNs) != fmt.Sprint(want) {
+		t.Fatalf("send times with every 10th line sampled: %v, want %v", c0.MissingSentNs, want)
+	}
+
+	// the first lines are lost: nothing arrived before the range
+	tr = newSeqTracker(1)
+	feed(tr, func(seq int) bool { return seq <= 2 || (seq >= 50 && seq <= 52) })
+	c0 = tr.check(map[int64]int64{0: 100}, 20).Conns["0"]
+	want = [][2]int64{{0, sentOf(3)}, {sentOf(49), sentOf(53)}}
+	if fmt.Sprint(c0.MissingSentNs) != fmt.Sprint(want) {
+		t.Fatalf("send times of a range at the start: %v, want 0 and the line after it, then %v", c0.MissingSentNs, want[1])
+	}
+
+	// the lines up to the end are lost: nothing arrived after the range
+	tr = newSeqTracker(1)
+	feed(tr, func(seq int) bool { return seq >= 90 })
+	c0 = tr.check(map[int64]int64{0: 100}, 20).Conns["0"]
+	if fmt.Sprint(c0.MissingSentNs) != fmt.Sprint([][2]int64{{sentOf(89), 0}}) {
+		t.Fatalf("send times of a range at the end: %v, want the line before it and 0", c0.MissingSentNs)
 	}
 }

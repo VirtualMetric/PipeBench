@@ -252,6 +252,10 @@ type seqCheckResult struct {
 		Missing       int64      `json:"missing"`
 		Extra         int64      `json:"extra"`
 		MissingRanges [][2]int64 `json:"missing_ranges,omitempty"`
+		// MissingSentNs: for each missing range, when the last line before it
+		// and the first line after it that arrived were sent, in unix nanos
+		// (0: not known)
+		MissingSentNs [][2]int64 `json:"missing_sent_ns,omitempty"`
 	} `json:"conns"`
 }
 
@@ -366,6 +370,9 @@ type scenarioRun struct {
 	disruptionAckedOK bool
 	upAt              time.Time
 	loadStarted       time.Time
+	// stepsEnded is when the last step ended: from then on no step takes a
+	// node down, and a node that stops has stopped by itself (stoppedByItself)
+	stepsEnded time.Time
 
 	steps    []scenarioStepReport
 	events   []scenarioEvent
@@ -615,13 +622,8 @@ func (r *Runner) runClusterScenario(tc *config.TestCase, subject config.Subject)
 		defer sampler.finish(r.ctx)
 	}
 
-	for i, st := range sc.Steps {
-		if err := r.ctx.Err(); err != nil {
-			return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
-		}
-		if err := sr.runStep(i, st); err != nil {
-			return results.RunResult{}, err
-		}
+	if err := sr.runSteps(sc.Steps); err != nil {
+		return results.RunResult{}, err
 	}
 	sr.restoreAtEnd(r.ctx)
 	if sr.loadStarted.IsZero() {
@@ -1499,14 +1501,16 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		}
 		sr.disrupt(i, "kill "+sig, n)
 		// SIGCONT wakes a node that SIGSTOP froze; every other signal this
-		// step sends takes the node out of service.
-		if sig == "SIGCONT" {
-			delete(sr.down, n)
-		} else {
+		// step sends takes the node out of service. A node is up again only
+		// once the signal went
+		if sig != "SIGCONT" {
 			sr.down[n] = true
 		}
 		if err := dockerCmd(sr.ctx, 30*time.Second, "kill", "-s", sig, c); err != nil {
 			return false, fmt.Sprintf("docker kill -s %s %s: %v", sig, c, err), nil
+		}
+		if sig == "SIGCONT" {
+			delete(sr.down, n)
 		}
 		return true, fmt.Sprintf("sent %s to node %d%s", sig, n, found), nil
 	case "stop":
@@ -1521,10 +1525,10 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		return true, fmt.Sprintf("stopped node %d in %s", n, fmtMs(time.Since(start).Milliseconds())), nil
 	case "restart":
 		sr.disrupt(i, "restart", n)
-		delete(sr.down, n)
 		if err := dockerCmd(sr.ctx, grace+60*time.Second, "restart", "-t", graceSecs, c); err != nil {
 			return false, fmt.Sprintf("docker restart %s: %v", c, err), nil
 		}
+		delete(sr.down, n)
 		sr.relink(n)
 		return true, fmt.Sprintf("restarted node %d in %s", n, fmtMs(time.Since(start).Milliseconds())), nil
 	case "start":
@@ -1535,13 +1539,13 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 			}
 		}
 		sr.disrupt(i, "start", n)
-		delete(sr.down, n)
 		if st.Image != "" {
 			detail, failure := sr.moveNodeToImage(i, n, st.Image)
 			if failure != "" {
 				_ = os.Remove(argsFile)
 				return false, failure, nil
 			}
+			delete(sr.down, n)
 			sr.active[n] = true
 			sr.relink(n)
 			if st.Recover == "" {
@@ -1578,6 +1582,7 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 			_ = os.Remove(argsFile)
 			return false, fmt.Sprintf("docker start %s: %v", c, err), nil
 		}
+		delete(sr.down, n)
 		sr.active[n] = true
 		sr.relink(n)
 		if st.Recover != "" {
@@ -1614,11 +1619,12 @@ func (sr *scenarioRun) nodeAction(i int, st config.ScenarioStep, rep *scenarioSt
 		if st.Do == "pause" {
 			sr.disrupt(i, "pause", n)
 			sr.down[n] = true
-		} else {
-			delete(sr.down, n)
 		}
 		if err := dockerCmd(sr.ctx, 30*time.Second, st.Do, c); err != nil {
 			return false, fmt.Sprintf("docker %s %s: %v", st.Do, c, err), nil
+		}
+		if st.Do == "unpause" {
+			delete(sr.down, n)
 		}
 		return true, fmt.Sprintf("%sd node %d", st.Do, n), nil
 	case "disconnect":
@@ -1974,6 +1980,7 @@ func (sr *scenarioRun) scaleTo(i int, st config.ScenarioStep) (bool, string, err
 			return false, fmt.Sprintf("starting %v: %v", services, err), nil
 		}
 		for _, n := range started {
+			delete(sr.down, n)
 			sr.relink(n)
 		}
 	} else {
@@ -2073,6 +2080,8 @@ func (sr *scenarioRun) rollingRestart(i int, st config.ScenarioStep) (bool, stri
 		if failure != "" {
 			return false, failure, nil
 		}
+		// The node is back, also one that a step had stopped
+		delete(sr.down, n)
 		sr.relink(n)
 		// Only a round that began once the node was back counts. The
 		// disruption is noted before the node stops, and a round read while
@@ -2439,7 +2448,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	}
 
 	// Drain: wait until every acknowledged line arrived at every receiver,
-	// or nothing new arrives at one for 30 seconds, within the drain budget.
+	// or nothing new arrives at one for the quiet time, within the drain budget.
 	drain := sr.sc.DrainOrDefault()
 	fmt.Printf("  draining (up to %s)…\n", drain)
 	deadline := time.Now().Add(drain)
@@ -2617,7 +2626,7 @@ func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, re
 		fmtMs(rep.Leadership.SplitBrainMs), fmtMs(rep.Leadership.StreamSplitMs), fmtMs(rep.Leadership.StreamLeaderlessMs))
 
 	// Verdict.
-	v := scenarioVerdict{reasons: append([]string(nil), sr.failures...)}
+	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedAtVerdict(rounds)...)}
 	ex := sr.sc.Expect
 	if ex.MinAcked > 0 && rep.Acked < ex.MinAcked {
 		v.reasons = append(v.reasons, fmt.Sprintf("only %d lines were acknowledged, fewer than min_acked %d", rep.Acked, ex.MinAcked))
@@ -2768,13 +2777,42 @@ func (rc scenarioReceiver) describe() string {
 	return "receiver " + rc.ID
 }
 
+// drainReceiver reads receiver rc's sequence check every 2 seconds,
+// until every acknowledged line arrived there, or nothing new arrived for the
+// case's quiet time, until deadline (drainSeqCheck).
+func (sr *scenarioRun) drainReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (seqCheckResult, bool, error) {
+	return drainSeqCheck(sr.ctx, func() (seqCheckResult, error) { return receiverSeqCheckAt(rc.Port, acked) },
+		deadline, sr.sc.DrainQuietOrDefault(), 2*time.Second)
+}
+
+// describeMissing lists missing ranges of SEQs, each with when the lines around
+// it were sent where the receiver knows it: "[12 40] sent 10:01:02.250 to
+// 10:01:02.900". The missing lines were sent between those two times, so a
+// reader can tell which disruption lost them.
+func describeMissing(ranges, sentNs [][2]int64) string {
+	at := func(ns int64) string {
+		if ns <= 0 {
+			return "?"
+		}
+		return time.Unix(0, ns).UTC().Format("15:04:05.000")
+	}
+	parts := make([]string, len(ranges))
+	for i, r := range ranges {
+		parts[i] = fmt.Sprintf("[%d %d]", r[0], r[1])
+		if i < len(sentNs) && (sentNs[i][0] > 0 || sentNs[i][1] > 0) {
+			parts[i] += fmt.Sprintf(" sent %s to %s", at(sentNs[i][0]), at(sentNs[i][1]))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 // checkReceiver drains one receiver and reads its counts. It waits until
-// every acknowledged line arrived there, or nothing new arrives for 30
-// seconds, until the deadline. A receiver that never answers is a failure:
-// a zero count would pass max_loss on a check that never ran.
+// every acknowledged line arrived there, or nothing new arrives for the
+// case's quiet time (drain_quiet_seconds, 30 seconds by default), until the
+// deadline. A receiver that never answers is a failure: a zero count would
+// pass max_loss on a check that never ran.
 func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (receiverResult, error) {
-	check, checked, err := drainSeqCheck(sr.ctx, func() (seqCheckResult, error) { return receiverSeqCheckAt(rc.Port, acked) },
-		deadline, 30*time.Second, 2*time.Second)
+	check, checked, err := sr.drainReceiver(rc, acked, deadline)
 	if sr.ctx.Err() != nil {
 		return receiverResult{}, fmt.Errorf("interrupted: %w", sr.ctx.Err())
 	}
@@ -2798,7 +2836,7 @@ func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64
 	}
 	for conn, cc := range check.Conns {
 		if cc.Missing > 0 {
-			fmt.Printf("    conn %s: missing %d, first ranges %v\n", conn, cc.Missing, cc.MissingRanges)
+			fmt.Printf("    conn %s: missing %d, first ranges %s\n", conn, cc.Missing, describeMissing(cc.MissingRanges, cc.MissingSentNs))
 		}
 	}
 	if check.Duplicates > 0 {
@@ -3088,7 +3126,7 @@ func (sr *scenarioRun) finishWithoutLoad(rep scenarioReport) (scenarioReport, sc
 	rep.HealthTrail = healthTrail(rounds)
 	fmt.Printf("  leadership: %d rounds read, %d leader changes, most self-named leaders at once %d, two-leader time %s\n",
 		rep.Leadership.Rounds, rep.Leadership.LeaderChanges, rep.Leadership.MaxSelfClaimed, fmtMs(rep.Leadership.SplitBrainMs))
-	v := scenarioVerdict{reasons: append([]string(nil), sr.failures...)}
+	v := scenarioVerdict{reasons: append(append([]string(nil), sr.failures...), sr.stoppedAtVerdict(rounds)...)}
 	reasons, notes := withoutLoadVerdict(rep, sr.sc.Expect, sr.tc.Correctness.ValidateDedup, metricsErr)
 	v.reasons = append(v.reasons, reasons...)
 	sr.notes = append(sr.notes, notes...)
@@ -3531,6 +3569,77 @@ func arrivalsAfter(tl receiverTimeline, at time.Time) (last time.Time, count int
 		}
 	}
 	return last, count
+}
+
+// runSteps runs the case's steps in order, and notes when the last one ended
+// (stepsEnded): from then on no step takes a node down, and a node that stops
+// has stopped by itself (stoppedByItself).
+func (sr *scenarioRun) runSteps(steps []config.ScenarioStep) error {
+	for i, st := range steps {
+		if err := sr.ctx.Err(); err != nil {
+			return fmt.Errorf("interrupted: %w", err)
+		}
+		if err := sr.runStep(i, st); err != nil {
+			return err
+		}
+	}
+	sr.stepsEnded = time.Now()
+	return nil
+}
+
+// testContainerStates, when a test sets it, answers for containerStates at the
+// verdict (stoppedAtVerdict). Tests only.
+var testContainerStates func(containers []string) map[string]string
+
+// stoppedAtVerdict reads every node's container once more as the verdict is
+// made, and returns the failures of stoppedByItself over the probe's rounds
+// and that read. The probe's newest round is a few seconds old by then, and a
+// node that stopped since would pass. A case without a generator has no
+// drain, so it is checked only up to its verdict.
+func (sr *scenarioRun) stoppedAtVerdict(rounds []healthRound) []string {
+	if sr.stepsEnded.IsZero() {
+		return nil
+	}
+	read := testContainerStates
+	if read == nil {
+		read = func(containers []string) map[string]string { return containerStates(sr.ctx, containers) }
+	}
+	states := read(sr.containers)
+	last := healthRound{At: time.Now()}
+	for i, c := range sr.containers {
+		last.Nodes = append(last.Nodes, nodeHealth{Node: i + 1, State: states[c]})
+	}
+	return sr.stoppedByItself(append(append([]healthRound(nil), rounds...), last))
+}
+
+// stoppedByItself returns a failure for each node that stopped by itself
+// after the last step: a node that is a member, and that no step took down or
+// paused, whose container a round read after the steps found not running, up
+// to the verdict. A node that a step cut off still runs its container, so it
+// counts. Before, nothing looked at the nodes after the last step, and a node
+// that stopped by itself, crashed or ran out of memory there passed unseen as
+// long as no confirmed line was lost.
+func (sr *scenarioRun) stoppedByItself(rounds []healthRound) []string {
+	if sr.stepsEnded.IsZero() {
+		return nil
+	}
+	stopped := map[int]bool{}
+	var out []string
+	for _, r := range rounds {
+		if r.At.Before(sr.stepsEnded) {
+			continue
+		}
+		for _, h := range r.Nodes {
+			n := h.Node
+			if !sr.active[n] || sr.down[n] || stopped[n] || h.State == "" || h.State == "running" {
+				continue
+			}
+			stopped[n] = true
+			out = append(out, fmt.Sprintf("node %d stopped by itself: its container was %s at %s UTC, after the last step, and no step had taken it down",
+				n, h.State, r.At.UTC().Format("15:04:05.000")))
+		}
+	}
+	return out
 }
 
 // healthTrail keeps one line for every round whose state differs from the

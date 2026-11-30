@@ -26,15 +26,21 @@ import (
 
 // copyOutState is what one round of reads says of the streams that the node
 // about to be killed leads: the ones with every copy they want current, and
-// the first one found with no current copy but the node's own.
+// every one with no current copy but the node's own, in name order.
 type copyOutState struct {
 	// counts is false for a round that can't show the state as one failure:
 	// a member is down, cut off or not healthy, a member says that a member is
 	// behind, or a step's fault is in force.
 	counts  bool
 	current []string
-	out     string
-	peers   []string
+	outs    []copyOutStream
+}
+
+// copyOutStream is a stream that a round found with no current copy but its
+// leader's, and the copies that the leader lists as offline or not current.
+type copyOutStream struct {
+	name  string
+	peers []string
 }
 
 // leaderAloneCurrent reports whether a stream that wants 2 copies or more has
@@ -77,25 +83,33 @@ func (sr *scenarioRun) copyOutRound(r healthRound, n int) copyOutState {
 		}
 		if !s.shortOfWanted() {
 			st.current = append(st.current, name)
-		} else if st.out == "" && leaderAloneCurrent(s) {
-			st.out, st.peers = name, s.OfflinePeers
+		} else if leaderAloneCurrent(s) {
+			st.outs = append(st.outs, copyOutStream{name: name, peers: s.OfflinePeers})
 		}
 	}
 	return st
 }
 
-// stillOut reports whether node n's own /health, read now, still says that
-// stream has no current copy but n's own. A test answers for the node through
-// sr.victimHealth.
-func (sr *scenarioRun) stillOut(n int, stream string) bool {
+// stillOut returns the streams among outs that node n's own /health, read
+// once now, still says have no current copy but n's own. A test answers for the
+// node through sr.victimHealth.
+func (sr *scenarioRun) stillOut(n int, outs []copyOutStream) []copyOutStream {
 	var h nodeHealth
 	if sr.victimHealth != nil {
 		h = sr.victimHealth(n)
 	} else {
 		h = readNodeHealth(sr.ctx, n, sr.containers[n-1])
 	}
-	s, ok := h.Copies[stream]
-	return h.Reachable && h.Name != "" && ok && s.Leader == h.Name && leaderAloneCurrent(s)
+	if !h.Reachable || h.Name == "" {
+		return nil
+	}
+	var still []copyOutStream
+	for _, o := range outs {
+		if s, ok := h.Copies[o.name]; ok && s.Leader == h.Name && leaderAloneCurrent(s) {
+			still = append(still, o)
+		}
+	}
+	return still
 }
 
 // waitCopyOut waits for up to within for a stream that node n leads to go
@@ -111,6 +125,7 @@ func (sr *scenarioRun) waitCopyOut(n int, within time.Duration, record string) (
 	start := time.Now()
 	deadline := start.Add(within)
 	w := &copyOutWatch{}
+	var still []copyOutStream
 	found := func(r healthRound) bool {
 		if w.again(r.At) {
 			return false
@@ -126,35 +141,53 @@ func (sr *scenarioRun) waitCopyOut(n int, within time.Duration, record string) (
 			return fmt.Sprintf("after %s, in which no stream it leads had its other copies leave the in-sync set", within), nil
 		}
 		// The round can be a few seconds old: its reads began before it was
-		// made. Read the node once more, and kill only if the stream is still
-		// out. Otherwise go on waiting: the copy is back, or the node no longer
-		// says so
-		if sr.stillOut(n, w.out.out) {
+		// made. Read the node once more, and kill only if a stream it found is
+		// still out. Otherwise go on waiting: the copies are back, or the node
+		// no longer says so
+		if still = sr.stillOut(n, w.found); len(still) > 0 {
 			break
 		}
 		w.reset()
 	}
-	out := w.out
 	ms := time.Since(start).Milliseconds()
 	sr.copyOutFound++
 	sr.counts["kills_with_copy_out"] = int64(sr.copyOutFound)
 	sr.record(record, float64(ms))
+	return describeCopyOut(still, ms), nil
+}
+
+// describeCopyOut says which streams a kill found out, ms into its wait, as the
+// end of a sentence that starts "sent SIGKILL to node 3". It names every one of
+// them, and the copies that each one's leader listed as out.
+func describeCopyOut(outs []copyOutStream, ms int64) string {
 	// Defensive: a stream counts as out only with a copy listed as offline,
 	// and the director names each copy that it lists
-	peers := "not named"
-	if len(out.peers) > 0 {
-		peers = strings.Join(out.peers, ", ")
+	peersOf := func(o copyOutStream) string {
+		if len(o.peers) == 0 {
+			return "not named"
+		}
+		return strings.Join(o.peers, ", ")
 	}
-	return fmt.Sprintf("when stream %s had no current copy but its own, %s into the wait (the other copies: %s)", out.out, fmtMs(ms), peers), nil
+	if len(outs) == 1 {
+		return fmt.Sprintf("when stream %s had no current copy but its own, %s into the wait (the other copies: %s)", outs[0].name, fmtMs(ms), peersOf(outs[0]))
+	}
+	names := make([]string, len(outs))
+	others := make([]string, len(outs))
+	for i, o := range outs {
+		names[i] = o.name
+		others[i] = o.name + ": " + peersOf(o)
+	}
+	return fmt.Sprintf("when streams %s had no current copy but their own, %s into the wait (the other copies: %s)", strings.Join(names, ", "), fmtMs(ms), strings.Join(others, "; "))
 }
 
 // copyOutWatch follows the rounds of one wait for a copy out of the in-sync
 // set. inARow holds, for each stream, how many rounds in a row that count
-// found it current, and out the round that found one of them out after two.
+// found it current, and found the streams that the round that counted found
+// out after two such rounds.
 type copyOutWatch struct {
 	inARow map[string]int
 	last   time.Time
-	out    copyOutState
+	found  []copyOutStream
 }
 
 // again reports whether the round of at was seen already: waitRoundAfter reads
@@ -168,16 +201,22 @@ func (w *copyOutWatch) again(at time.Time) bool {
 }
 
 // see takes the next round, and reports whether it found a stream out after
-// two rounds in a row that count found it current. A round that does not
-// count starts every stream again, and so does a round that finds a stream
-// anything but current.
+// two rounds in a row that count found it current, and keeps every such stream
+// in found. A round that does not count starts every stream again, and so does
+// a round that finds a stream anything but current.
 func (w *copyOutWatch) see(st copyOutState) bool {
 	if !st.counts {
 		w.reset()
 		return false
 	}
-	if st.out != "" && w.inARow[st.out] >= 2 {
-		w.out = st
+	var found []copyOutStream
+	for _, o := range st.outs {
+		if w.inARow[o.name] >= 2 {
+			found = append(found, o)
+		}
+	}
+	if len(found) > 0 {
+		w.found = found
 		return true
 	}
 	next := make(map[string]int, len(st.current))
