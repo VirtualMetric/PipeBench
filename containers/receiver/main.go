@@ -851,14 +851,23 @@ func trackSeq(line []byte) {
 	trackSeqIn(line, 0)
 }
 
-// trackSeqIn is trackSeq for a line of the post with the ID post (openPost).
+// trackSeqIn is trackSeq for a line of the post with the ID post (openPost). A
+// blank line does not reach the sequence tracker, as countBody keeps it from the
+// other receivers. It is not a record, and the tracker would count it as a line
+// without a sequence number, which fails a case that allows none. Every other
+// count, of lines, of bytes and of distinct lines, takes it as before.
 func trackSeqIn(line []byte, post int64) {
-	if seqTrack != nil {
+	if seqTrack != nil && !blankLine(line) {
 		seqTrack.recordIn(line, time.Now().UnixNano(), post)
 	}
 	if keyTrack != nil {
 		keyTrack.record(line)
 	}
+}
+
+// blankLine reports whether line holds nothing but white space.
+func blankLine(line []byte) bool {
+	return len(bytes.TrimSpace(line)) == 0
 }
 
 // openPost numbers the HTTP request r for the sequence tracker, when it keeps

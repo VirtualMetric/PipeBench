@@ -255,6 +255,61 @@ func TestACutPieceIsNotTheRecord(t *testing.T) {
 	}
 }
 
+// A blank line is not a record, so it never reaches the sequence check, where it
+// would count as a line without a sequence number, which a case that allows none
+// fails on. The TCP receiver and both HTTP endpoints still count it as a line, with
+// its bytes, as before, so the throughput that a benchmark measures is unchanged.
+func TestABlankLineIsNotARecord(t *testing.T) {
+	old := seqTrack
+	t.Cleanup(func() { seqTrack = old })
+	const body = "CONN=7 SEQ=0 TS=1 aaaa\n\n  \r\nCONN=7 SEQ=1 TS=2 bbbb\n\n"
+	check := func(t *testing.T, cnt *counters, wantLines, wantBytes int64) {
+		t.Helper()
+		got := seqTrack.check(map[int64]int64{7: 2}, 5)
+		if got.Unique != 2 || got.Missing != 0 || got.Unparsed != 0 || got.Cut != 0 {
+			t.Errorf("unique %d missing %d unparsed %d cut %d, want 2 0 0 0", got.Unique, got.Missing, got.Unparsed, got.Cut)
+		}
+		if lines, bytes, _, _ := cnt.totals(); lines != wantLines || bytes != wantBytes {
+			t.Errorf("%d lines and %d bytes counted, want %d and %d", lines, bytes, wantLines, wantBytes)
+		}
+	}
+
+	t.Run("tcp", func(t *testing.T) {
+		seqTrack = newSeqTracker(1)
+		cnt := &counters{}
+		sender, conn := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleConn(conn, cnt.newShard(), newValidator(), config{})
+		}()
+		if _, err := sender.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		sender.Close()
+		<-done
+		// Five lines: the scanner drops the carriage return, and the last newline
+		// ends an empty line
+		check(t, cnt, 5, 51)
+	})
+	for name, h := range map[string]func(*counters) http.Handler{
+		"http receive mode":  func(cnt *counters) http.Handler { return newHTTPReceiveHandler(config{}, cnt, newValidator()) },
+		"http data endpoint": func(cnt *counters) http.Handler { return newHTTPDataHandler(config{}, cnt, newValidator()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			seqTrack = newSeqTracker(1)
+			cnt := &counters{}
+			rec := httptest.NewRecorder()
+			h(cnt).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("the post was answered %d", rec.Code)
+			}
+			// Four lines: the handlers trim the newlines at the end of the body
+			check(t, cnt, 4, 51)
+		})
+	}
+}
+
 // TestSeqCountsKeepTheHashCountsForLinesWithoutASequence: the tracker is on
 // for every scenario case. Rows from a database carry no sequence number, so
 // the tracker counts no line, and its zeros must not replace the hash-based
