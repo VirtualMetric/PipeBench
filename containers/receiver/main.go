@@ -772,9 +772,6 @@ func handleConn(conn net.Conn, shard *connStats, val *validator, cfg config) {
 			trackCut()
 			continue
 		}
-		if blankLine(b) {
-			continue
-		}
 		shard.recordLine(int64(len(b)) + 1)
 		if needsValidation {
 			val.recordLine(b, cfg)
@@ -787,14 +784,6 @@ func handleConn(conn net.Conn, shard *connStats, val *validator, cfg config) {
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintf(os.Stderr, "receiver: conn %s: %v\n", conn.RemoteAddr(), err)
 	}
-}
-
-// blankLine reports whether line holds nothing but white space. A blank line is
-// not a record, so the TCP and HTTP receivers skip it, as countBody does for the
-// other receivers. Counted, it would be a line without a sequence number, and
-// fail a case that allows none.
-func blankLine(line []byte) bool {
-	return len(bytes.TrimSpace(line)) == 0
 }
 
 // scanWholeLines splits a connection into lines, as bufio.ScanLines does, and
@@ -862,14 +851,23 @@ func trackSeq(line []byte) {
 	trackSeqIn(line, 0)
 }
 
-// trackSeqIn is trackSeq for a line of the post with the ID post (openPost).
+// trackSeqIn is trackSeq for a line of the post with the ID post (openPost). A
+// blank line does not reach the sequence tracker, as countBody keeps it from the
+// other receivers. It is not a record, and the tracker would count it as a line
+// without a sequence number, which fails a case that allows none. Every other
+// count, of lines, of bytes and of distinct lines, takes it as before.
 func trackSeqIn(line []byte, post int64) {
-	if seqTrack != nil {
+	if seqTrack != nil && !blankLine(line) {
 		seqTrack.recordIn(line, time.Now().UnixNano(), post)
 	}
 	if keyTrack != nil {
 		keyTrack.record(line)
 	}
+}
+
+// blankLine reports whether line holds nothing but white space.
+func blankLine(line []byte) bool {
+	return len(bytes.TrimSpace(line)) == 0
 }
 
 // openPost numbers the HTTP request r for the sequence tracker, when it keeps
@@ -930,9 +928,6 @@ func newHTTPReceiveHandler(cfg config, cnt *counters, val *validator) http.Handl
 			lines := strings.Split(content, "\n")
 			for _, l := range lines {
 				lineBytes := []byte(l)
-				if blankLine(lineBytes) {
-					continue
-				}
 				httpShard.recordLine(int64(len(lineBytes)) + 1)
 				if needsValidation {
 					val.recordLine(lineBytes, cfg)
@@ -1065,13 +1060,7 @@ func newHTTPDataHandler(cfg config, cnt *counters, val *validator) http.Handler 
 			if isBulk && i%2 == 0 {
 				continue
 			}
-			line := []byte(l)
-			// A blank line between documents is not a record. In a bulk body, the
-			// lines count by their place, so a bulk body is read as it is
-			if !isBulk && blankLine(line) {
-				continue
-			}
-			lineCallback(line)
+			lineCallback([]byte(l))
 			docCount++
 		}
 
