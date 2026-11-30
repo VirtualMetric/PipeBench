@@ -2439,7 +2439,7 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	}
 
 	// Drain: wait until every acknowledged line arrived at every receiver,
-	// or nothing new arrives at one for 30 seconds, within the drain budget.
+	// or nothing new arrives at one for the quiet time, within the drain budget.
 	drain := sr.sc.DrainOrDefault()
 	fmt.Printf("  draining (up to %s)…\n", drain)
 	deadline := time.Now().Add(drain)
@@ -2768,13 +2768,21 @@ func (rc scenarioReceiver) describe() string {
 	return "receiver " + rc.ID
 }
 
+// drainReceiver reads receiver rc's sequence check every 2 seconds,
+// until every acknowledged line arrived there, or nothing new arrived for the
+// case's quiet time, until deadline (drainSeqCheck).
+func (sr *scenarioRun) drainReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (seqCheckResult, bool, error) {
+	return drainSeqCheck(sr.ctx, func() (seqCheckResult, error) { return receiverSeqCheckAt(rc.Port, acked) },
+		deadline, sr.sc.DrainQuietOrDefault(), 2*time.Second)
+}
+
 // checkReceiver drains one receiver and reads its counts. It waits until
-// every acknowledged line arrived there, or nothing new arrives for 30
-// seconds, until the deadline. A receiver that never answers is a failure:
-// a zero count would pass max_loss on a check that never ran.
+// every acknowledged line arrived there, or nothing new arrives for the
+// case's quiet time (drain_quiet_seconds, 30 seconds by default), until the
+// deadline. A receiver that never answers is a failure: a zero count would
+// pass max_loss on a check that never ran.
 func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (receiverResult, error) {
-	check, checked, err := drainSeqCheck(sr.ctx, func() (seqCheckResult, error) { return receiverSeqCheckAt(rc.Port, acked) },
-		deadline, 30*time.Second, 2*time.Second)
+	check, checked, err := sr.drainReceiver(rc, acked, deadline)
 	if sr.ctx.Err() != nil {
 		return receiverResult{}, fmt.Errorf("interrupted: %w", sr.ctx.Err())
 	}
