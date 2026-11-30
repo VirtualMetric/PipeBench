@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,9 +72,11 @@ func TestTheVerdictFailsANodeThatStoppedByItself(t *testing.T) {
 }
 
 // A step that brings a node back clears its down mark, so that a stop of that node after the
-// steps is caught: start, restart and unpause once their Docker command worked, a rolling restart
+// steps is caught: start, restart, unpause and a kill with SIGCONT once their Docker command
+// worked, a start with image once the node runs a new container of the image, a rolling restart
 // once the node is back, and the scale-out half of scale_to once the nodes are started. A step
-// whose Docker command failed leaves the mark, so the stop check doesn't blame the node for it.
+// whose Docker command failed leaves the mark, so the stop check doesn't blame the node for it. A
+// kill with any other signal sets the mark.
 func TestAStepThatBringsANodeBackClearsItsDownMark(t *testing.T) {
 	var fail atomic.Bool
 	origCmd := dockerCmd
@@ -85,20 +88,32 @@ func TestAStepThatBringsANodeBackClearsItsDownMark(t *testing.T) {
 	}
 	t.Cleanup(func() { dockerCmd = origCmd })
 
-	for _, do := range []string{"start", "restart", "unpause"} {
+	// a kill with SIGCONT wakes a node that SIGSTOP froze
+	for _, st := range []config.ScenarioStep{
+		{Do: "start", Node: "3"}, {Do: "restart", Node: "3"}, {Do: "unpause", Node: "3"}, {Do: "kill", Signal: "SIGCONT", Node: "3"},
+	} {
+		do := strings.TrimSpace(st.Do + " " + st.Signal)
 		sr := copiesRun(feedRounds(t, func(int) healthRound { return twoCopiesEach() }))
 		sr.down[3] = true
 		fail.Store(true)
-		if ok, _, _ := sr.doStep(0, config.ScenarioStep{Do: do, Node: "3"}, &scenarioStepReport{}); ok || !sr.down[3] {
+		if ok, _, _ := sr.doStep(0, st, &scenarioStepReport{}); ok || !sr.down[3] {
 			t.Fatalf("a %s whose Docker command failed cleared the down mark (ok %v)", do, ok)
 		}
 		fail.Store(false)
-		if ok, detail, err := sr.doStep(0, config.ScenarioStep{Do: do, Node: "3"}, &scenarioStepReport{}); err != nil || !ok || sr.down[3] {
+		if ok, detail, err := sr.doStep(0, st, &scenarioStepReport{}); err != nil || !ok || sr.down[3] {
 			t.Fatalf("a %s that worked left the down mark: %v %s", do, err, detail)
 		}
 	}
-
+	// a kill with any other signal sets it
 	sr := copiesRun(feedRounds(t, func(int) healthRound { return twoCopiesEach() }))
+	if ok, detail, err := sr.doStep(0, config.ScenarioStep{Do: "kill", Signal: "SIGSTOP", Node: "3"}, &scenarioStepReport{}); err != nil || !ok || !sr.down[3] {
+		t.Fatalf("a kill SIGSTOP left node 3 not marked down (ok %v): %v %s", ok, err, detail)
+	}
+
+	// a start with image clears the mark only once the node runs a new container of that image
+	startWithImage(t, &fail)
+
+	sr = copiesRun(feedRounds(t, func(int) healthRound { return twoCopiesEach() }))
 	sr.down[3] = true
 	if ok, detail, err := sr.doStep(0, config.ScenarioStep{Do: "rolling_restart", Within: "5s"}, &scenarioStepReport{}); err != nil || !ok || sr.down[3] {
 		t.Fatalf("a rolling restart left node 3 marked down (ok %v): %v %s", ok, err, detail)
@@ -123,6 +138,48 @@ func TestAStepThatBringsANodeBackClearsItsDownMark(t *testing.T) {
 type startsServices struct{ orchestrator.Orchestrator }
 
 func (startsServices) RestartServices(...string) error { return nil }
+
+func (startsServices) RecreateServiceWithImage(string, string) error { return nil }
+
+// startWithImage checks that a start with image clears node 3's down mark when the node's new
+// container runs the image, and keeps it when the new container runs another image. Docker is
+// replaced: the node is not running, the image's ID is sha256:new, and every look at the
+// container's ID finds a new one. fail makes the new container run another image.
+func startWithImage(t *testing.T, fail *atomic.Bool) {
+	t.Helper()
+	origRunning, origImage, origContainer, origContainerImage, origLogs := containerRunningState, imageFullID, containerID, containerImageID, dockerLogsTimed
+	t.Cleanup(func() {
+		containerRunningState, imageFullID, containerID, containerImageID, dockerLogsTimed = origRunning, origImage, origContainer, origContainerImage, origLogs
+		replacedLogs.reset()
+	})
+	containerRunningState = func(string) (bool, error) { return false, nil }
+	imageFullID = func(context.Context, string) string { return "sha256:new" }
+	var ids atomic.Int32
+	containerID = func(context.Context, string) string { return fmt.Sprintf("container-%d", ids.Add(1)) }
+	containerImageID = func(string) string {
+		if fail.Load() {
+			return "sha256:other"
+		}
+		return "sha256:new"
+	}
+	dockerLogsTimed = func(string) ([]byte, error) { return []byte("the old container's log"), nil }
+
+	sr := copiesRun(feedRounds(t, func(int) healthRound { return twoCopiesEach() }))
+	sr.orch = startsServices{}
+	sr.tmpDir = t.TempDir()
+	sr.sc = &config.ScenarioConfig{}
+	sr.nodeImage = map[int]string{}
+	sr.down[3] = true
+	st := config.ScenarioStep{Do: "start", Node: "3", Image: "director:next"}
+	fail.Store(true)
+	if ok, detail, _ := sr.doStep(0, st, &scenarioStepReport{}); ok || !sr.down[3] {
+		t.Fatalf("a start with image whose new container runs another image cleared the down mark (ok %v): %s", ok, detail)
+	}
+	fail.Store(false)
+	if ok, detail, err := sr.doStep(0, st, &scenarioStepReport{}); err != nil || !ok || sr.down[3] {
+		t.Fatalf("a start with image that worked left the down mark (ok %v): %v %s", ok, err, detail)
+	}
+}
 
 // A kill with wait_copy_out counts a stream that leaves the set although a stream that sorts before
 // it was out from the start of the wait. The audit of the first head found a version that judged only

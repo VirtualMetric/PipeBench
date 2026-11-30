@@ -120,8 +120,8 @@ func (sr *scenarioRun) startImageRef() string {
 
 // imageFullID returns the full ID of a local image, pulling the image first
 // when the machine does not have it. It returns "" when the image cannot be
-// found or pulled.
-func imageFullID(ctx context.Context, ref string) string {
+// found or pulled. Tests replace it.
+var imageFullID = func(ctx context.Context, ref string) string {
 	inspect := func() string {
 		out, err := exec.Command("docker", "image", "inspect", "-f", "{{.Id}}", ref).Output()
 		if err != nil {
@@ -141,8 +141,8 @@ func imageFullID(ctx context.Context, ref string) string {
 }
 
 // containerImageID returns the full ID of the image a container was created
-// from.
-func containerImageID(container string) string {
+// from. Tests replace it.
+var containerImageID = func(container string) string {
 	out, err := exec.Command("docker", "inspect", "-f", "{{.Image}}", container).Output()
 	if err != nil {
 		return ""
@@ -189,6 +189,12 @@ func (sr *scenarioRun) nodeImagesForReport() []scenarioImage {
 	return nil
 }
 
+// dockerLogsTimed returns a container's whole log, each line with its time.
+// Tests replace it.
+var dockerLogsTimed = func(container string) ([]byte, error) {
+	return exec.Command("docker", "logs", "-t", container).CombinedOutput()
+}
+
 // moveNodeToImage gives node n a new container from image, on the data its
 // volume keeps. The node must not be running: the step before it says how
 // the old version stopped (a clean stop or a kill). It keeps the old
@@ -211,7 +217,7 @@ func (sr *scenarioRun) moveNodeToImage(step, n int, image string) (detail, failu
 	// Docker drops the old container's log with the container. Without the
 	// log, the evidence of what the old version did is gone, so the step
 	// fails rather than go on without it.
-	out, err := exec.Command("docker", "logs", "-t", c).CombinedOutput()
+	out, err := dockerLogsTimed(c)
 	if err != nil {
 		return "", fmt.Sprintf("could not keep node %d's log before replacing its container: %v: %s", n, err, strings.TrimSpace(string(out)))
 	}
