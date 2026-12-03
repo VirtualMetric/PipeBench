@@ -198,3 +198,56 @@ func TestABaselineThatCantBeReadSaysSo(t *testing.T) {
 		t.Fatalf("have %d and reason %q, want the baseline reached", have, why)
 	}
 }
+
+// When a shared-state stream's drain ends on a failed read, the receiver gets
+// more tries before its counts are taken as out of date. A receiver that misses
+// the read at the end of the drain and answers a second later is no reason to
+// fail the stream.
+func TestASharedStateDrainThatEndsOnAFailedReadTriesTheReceiverAgain(t *testing.T) {
+	shortenAfterDrainRetry(t, 3*time.Second)
+	drainEnd := time.Now().Add(100 * time.Millisecond)
+	read := func(ctx context.Context) (seqCheckResult, error) {
+		now := time.Now()
+		switch {
+		case now.Before(drainEnd.Add(-50 * time.Millisecond)):
+			return seqCheckResult{Acked: 10, ReceivedAcked: 5, Missing: 5}, nil
+		case now.Before(drainEnd.Add(500 * time.Millisecond)):
+			return seqCheckResult{}, errors.New("restarting")
+		}
+		return seqCheckResult{Acked: 10, ReceivedAcked: 10}, nil
+	}
+	check, checked, err := drainAckedReceiver(context.Background(), read, drainEnd, time.Now().Add(time.Minute), time.Minute, 20*time.Millisecond)
+	if err != nil || !checked || check.Missing != 0 || check.ReceivedAcked != 10 {
+		t.Fatalf("check %+v, checked %v, error %v; want the answer read after the drain", check, checked, err)
+	}
+}
+
+// The tries after a shared-state stream's drain end at the run's deadline. A
+// run whose deadline has passed when the drain ends gets none, and one whose
+// deadline passes during the tries stops trying then.
+func TestASharedStateDrainGetsNoTriesPastTheRunsDeadline(t *testing.T) {
+	shortenAfterDrainRetry(t, 3*time.Second)
+	for _, c := range []struct {
+		name     string
+		deadline time.Duration
+	}{
+		{"the deadline passed when the drain ended", 100 * time.Millisecond},
+		{"the deadline passes during the tries", 600 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			start := time.Now()
+			drainEnd := start.Add(100 * time.Millisecond)
+			read := func(ctx context.Context) (seqCheckResult, error) {
+				if time.Now().Before(drainEnd.Add(-50 * time.Millisecond)) {
+					return seqCheckResult{Acked: 10, ReceivedAcked: 5, Missing: 5}, nil
+				}
+				return seqCheckResult{}, errors.New("the receiver is gone")
+			}
+			_, checked, err := drainAckedReceiver(context.Background(), read, drainEnd, start.Add(c.deadline), time.Minute, 20*time.Millisecond)
+			took := time.Since(start)
+			if !checked || err == nil || err.Error() != "the receiver is gone" || took > c.deadline+500*time.Millisecond {
+				t.Fatalf("checked %v, error %v after %s; want the out-of-date answer by the deadline, with the last read's error", checked, err, took)
+			}
+		})
+	}
+}

@@ -3930,17 +3930,81 @@ func waitCountGrows(ctx context.Context, count func() (int64, error), before int
 	}
 }
 
+// judgeBlockedBeforeChange judges the receiver's count before a config_change
+// pushes the changed config: delivery must be blocked, so at most leak lines
+// may have arrived. It adds each failure to errs, and returns whether the run
+// can go on. A count that can't be read is not 0: it would pass the check that
+// delivery was blocked, and become the baseline that delivery must grow past
+// after the change. So the run stops there.
+func judgeBlockedBeforeChange(rm ReceiverMetrics, readErr error, leak int64, errs *[]string) bool {
+	if readErr != nil {
+		*errs = append(*errs, fmt.Sprintf("could not read the receiver's count before the config change, so it is not known whether delivery was blocked: %v", readErr))
+		return false
+	}
+	fmt.Printf("  before config change: received=%s (expected ~0; target A is a dead endpoint)\n", formatCount(rm.LinesReceived))
+	if rm.LinesReceived > leak {
+		*errs = append(*errs, fmt.Sprintf(
+			"delivery was not blocked before the change (%s received) — config A is not pointing at a dead target; the change is untested",
+			formatCount(rm.LinesReceived),
+		))
+	}
+	return true
+}
+
+// judgePipelineData judges a pipeline_data run on the receiver's final read:
+// at least minRecv records arrived, and they passed the receiver's content
+// check for required. It adds each failure to errs, and returns the final
+// count and whether the read succeeded. When the read failed, it judges
+// nothing else: an earlier answer leaves out the records that arrived after
+// it, in its count and in its content check.
+func judgePipelineData(final ReceiverMetrics, readErr error, minRecv int64, required string, errs *[]string) (int64, bool) {
+	if readErr != nil {
+		*errs = append(*errs, fmt.Sprintf("could not read the receiver's final count and content check, so it is not known whether the delivered pipeline applied: %v", readErr))
+		return 0, false
+	}
+	if final.LinesReceived < minRecv {
+		*errs = append(*errs, fmt.Sprintf(
+			"delivered pipeline produced too few records at the receiver — %s received (expected >= %s); the VMF-delivered pipeline/library did not apply on the data path",
+			formatCount(final.LinesReceived), formatCount(minRecv),
+		))
+	} else {
+		fmt.Printf("  delivered pipeline produced %s record(s) at the receiver ✓\n", formatCount(final.LinesReceived))
+	}
+
+	// Honor the receiver's content check — required_substring is mandatory for
+	// this scenario (validated in case.go), so the receiver always runs a
+	// verdict. A nil verdict means the receiver never evaluated content (a
+	// misconfiguration), which must fail rather than pass silently.
+	switch {
+	case final.Passed == nil:
+		*errs = append(*errs, "receiver reported no content verdict despite required_substring being set (content was not validated)")
+	case !*final.Passed:
+		if len(final.Errors) > 0 {
+			*errs = append(*errs, "receiver content check failed (delivered pipeline/library did not produce the expected value): "+strings.Join(final.Errors, "; "))
+		} else {
+			*errs = append(*errs, "receiver content check failed (delivered pipeline/library did not produce the expected value)")
+		}
+	default:
+		fmt.Printf("  receiver content check passed (every record carries %q) ✓\n", required)
+	}
+	return final.LinesReceived, true
+}
+
 // countBeforeFailover reads the receiver's count once a stopped owner's last
 // lines have arrived. Delivery must grow past it for the failover to count.
-// When the count can't be read, it returns why the action fails. Before, the
-// run then compared with the baseline count, or with 0, so lines that arrived
-// before the owner stopped could pass for lines that the new owner delivered.
-func countBeforeFailover(count func() (int64, error)) (int64, string) {
+// When the count can't be read, it fails the action: it sets actionOK to false,
+// adds the reason to errs, and returns false, so that delivery is not judged.
+// Before, the run then compared with the baseline count, or with 0, so lines
+// that arrived before the owner stopped could pass for lines that the new
+// owner delivered.
+func countBeforeFailover(count func() (int64, error), actionOK *bool, errs *[]string) (int64, bool) {
 	n, err := count()
 	if err != nil {
-		return 0, fmt.Sprintf("could not read the receiver's count after the owner stopped, so it is not known whether delivery resumed after the failover: %v", err)
+		*actionOK = false
+		*errs = append(*errs, fmt.Sprintf("could not read the receiver's count after the owner stopped, so it is not known whether delivery resumed after the failover: %v", err))
+		return 0, false
 	}
-	return n, ""
+	return n, true
 }
 
 const (
@@ -4593,11 +4657,7 @@ func (r *Runner) runDirectorClusterCorrectness(tc *config.TestCase, subject conf
 					}
 					return rm.LinesReceived, nil
 				}
-				preFailover, unreadWhy := countBeforeFailover(count)
-				if unreadWhy != "" {
-					actionOK = false
-					errs = append(errs, unreadWhy)
-				}
+				preFailover, countRead := countBeforeFailover(count, &actionOK, &errs)
 				fmt.Printf("  waiting %s for the leader to detect the down node and reassign the device…\n", settle)
 				if err := sleepCtx(r.ctx, settle); err != nil {
 					return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
@@ -4637,7 +4697,7 @@ func (r *Runner) runDirectorClusterCorrectness(tc *config.TestCase, subject conf
 				}
 				// Without a count from when the owner stopped, there is nothing for
 				// delivery to grow past, and the action failed above.
-				if unreadWhy != "" {
+				if !countRead {
 					fmt.Println("  delivery after the failover not judged: the count from when the owner stopped could not be read")
 				} else if got, ok := waitCountGrows(r.ctx, count, preFailover+agentlessResumeLines-1, deliveryDeadline, 5*time.Second); ok {
 					fmt.Printf("  delivery resumed after the failover: %s lines, %s when the owner stopped ✓\n", formatCount(got), formatCount(preFailover))
@@ -6099,20 +6159,9 @@ func (r *Runner) runFleetAutomationCorrectness(tc *config.TestCase, subject conf
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		// A count that can't be read is not 0: it would pass the check that
-		// delivery was blocked, and become the baseline that delivery must grow
-		// past after the change.
 		rmB, qerr := r.queryReceiverMetrics(metricsPort, 10*time.Second)
-		if qerr != nil {
-			errs = append(errs, fmt.Sprintf("could not read the receiver's count before the config change, so it is not known whether delivery was blocked: %v", qerr))
+		if !judgeBlockedBeforeChange(rmB, qerr, leak, &errs) {
 			break
-		}
-		fmt.Printf("  before config change: received=%s (expected ~0; target A is a dead endpoint)\n", formatCount(rmB.LinesReceived))
-		if rmB.LinesReceived > leak {
-			errs = append(errs, fmt.Sprintf(
-				"delivery was not blocked before the change (%s received) — config A is not pointing at a dead target; the change is untested",
-				formatCount(rmB.LinesReceived),
-			))
 		}
 
 		// Phase 1: push the changed VMF (config B → working target) over the fleet link.
@@ -6375,11 +6424,9 @@ func (r *Runner) runFleetAutomationCorrectness(tc *config.TestCase, subject conf
 		}
 		fmt.Printf("  waiting for transformed records through the delivered pipeline (receiver >= %s, up to %s)…\n",
 			formatCount(minRecv), drainTimeout)
-		var rm ReceiverMetrics
 		for time.Now().Before(dd) {
 			cur, qe := r.queryReceiverMetrics(metricsPort, 10*time.Second)
 			if qe == nil {
-				rm = cur
 				finalCount = cur.LinesReceived
 				if cur.LinesReceived >= minRecv {
 					break
@@ -6390,40 +6437,10 @@ func (r *Runner) runFleetAutomationCorrectness(tc *config.TestCase, subject conf
 			}
 		}
 		// One final read so the content verdict reflects the settled receiver
-		// state. When it fails, the run can't judge an earlier answer instead:
-		// records that arrived after it are not in its count or its content check.
+		// state.
 		cur, qe := r.queryReceiverMetrics(metricsPort, 10*time.Second)
-		if qe != nil {
-			errs = append(errs, fmt.Sprintf("could not read the receiver's final count and content check, so it is not known whether the delivered pipeline applied: %v", qe))
-			break
-		}
-		rm = cur
-		finalCount = cur.LinesReceived
-
-		if finalCount < minRecv {
-			errs = append(errs, fmt.Sprintf(
-				"delivered pipeline produced too few records at the receiver — %s received (expected >= %s); the VMF-delivered pipeline/library did not apply on the data path",
-				formatCount(finalCount), formatCount(minRecv),
-			))
-		} else {
-			fmt.Printf("  delivered pipeline produced %s record(s) at the receiver ✓\n", formatCount(finalCount))
-		}
-
-		// Honor the receiver's content check — required_substring is mandatory for
-		// this scenario (validated in case.go), so the receiver always runs a
-		// verdict. A nil verdict means the receiver never evaluated content (a
-		// misconfiguration), which must fail rather than pass silently.
-		switch {
-		case rm.Passed == nil:
-			errs = append(errs, "receiver reported no content verdict despite required_substring being set (content was not validated)")
-		case !*rm.Passed:
-			if len(rm.Errors) > 0 {
-				errs = append(errs, "receiver content check failed (delivered pipeline/library did not produce the expected value): "+strings.Join(rm.Errors, "; "))
-			} else {
-				errs = append(errs, "receiver content check failed (delivered pipeline/library did not produce the expected value)")
-			}
-		default:
-			fmt.Printf("  receiver content check passed (every record carries %q) ✓\n", tc.Correctness.RequiredSubstring)
+		if n, read := judgePipelineData(cur, qe, minRecv, tc.Correctness.RequiredSubstring, &errs); read {
+			finalCount = n
 		}
 
 	case "pipeline_verify":
@@ -8827,31 +8844,34 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // queryReceiverMetrics reads the receiver's /metrics on port, and tries again
-// once a second until timeout has passed. The timeout also bounds a read that
-// hangs: a receiver that takes the connection and never answers fails the
-// read when the time is up. An answer other than 200 OK is a failed read, even
-// with a JSON body, because its counts would read as 0. The error names the
-// last failed read.
+// once a second until timeout has passed. One read may take receiverReadLimit,
+// whatever the timeout: a receiver with many lines takes seconds to answer, and
+// a read that answers counts as read. A receiver that takes the connection and
+// never answers fails the read when that limit is up. An answer other than 200
+// OK is a failed read, even with a JSON body, because its counts would read as
+// 0. The error names the last failed read.
 func (r *Runner) queryReceiverMetrics(port int, timeout time.Duration) (ReceiverMetrics, error) {
 	url := fmt.Sprintf("http://localhost:%d/metrics", port)
 	parent := r.ctx
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-	var lastErr error
+	deadline := time.Now().Add(timeout)
 	for {
+		ctx, cancel := context.WithTimeout(parent, receiverReadLimit)
 		m, err := getReceiverMetrics(ctx, url)
+		cancel()
 		if err == nil {
 			return m, nil
 		}
-		lastErr = err
-		if sleepCtx(ctx, time.Second) != nil {
-			if parent.Err() != nil {
-				return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", parent.Err())
-			}
-			return ReceiverMetrics{}, fmt.Errorf("receiver metrics not available after %s: %w", timeout, lastErr)
+		if parent.Err() != nil {
+			return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", parent.Err())
+		}
+		if !time.Now().Before(deadline) {
+			return ReceiverMetrics{}, fmt.Errorf("receiver metrics not available after %s: %w", timeout, err)
+		}
+		if sleepCtx(parent, min(time.Second, time.Until(deadline))) != nil {
+			return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", parent.Err())
 		}
 	}
 }

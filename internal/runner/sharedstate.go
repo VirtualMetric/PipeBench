@@ -1685,22 +1685,10 @@ func (run *ssRun) checkAckedStream(st config.SharedStateStream, genOut string, p
 		return nil
 	}
 	sent := gen.Ack.LinesAcked + gen.Ack.LinesUnacked
-	deadline := earliest(time.Now().Add(time.Minute), run.deadline)
-	check, checked, err := drainSeqCheck(run.r.ctx, func() (seqCheckResult, error) {
-		return receiverSeqCheckAt(port, gen.Ack.AckedPerConn)
-	}, deadline, 30*time.Second, 2*time.Second)
-	// When the drain ends on a failed read, the receiver gets a few more tries
-	// before the stream fails, as in a cluster scenario. An interrupted run
-	// ends the drain with the interrupt's error instead, and is not tried.
-	if err != nil && run.r.ctx.Err() == nil {
-		err = retryRead(run.r.ctx, afterDrainRetry, func(ctx context.Context) error {
-			c, readErr := receiverSeqCheckCtx(ctx, port, gen.Ack.AckedPerConn)
-			if readErr == nil {
-				check, checked = c, true
-			}
-			return readErr
-		})
-	}
+	drainEnd := earliest(time.Now().Add(time.Minute), run.deadline)
+	check, checked, err := drainAckedReceiver(run.r.ctx, func(ctx context.Context) (seqCheckResult, error) {
+		return receiverSeqCheckCtx(ctx, port, gen.Ack.AckedPerConn)
+	}, drainEnd, run.deadline, 30*time.Second, 2*time.Second)
 	if !checked {
 		run.fail("stream %s: the receiver did not answer the sequence check, so the loss is unknown: %v", st.StreamName(), err)
 		return nil
@@ -1973,4 +1961,36 @@ func (run *ssRun) saveEvidence() {
 	if data, err := json.MarshalIndent(run.measures, "", "  "); err == nil {
 		write("measures.json", string(data))
 	}
+}
+
+// drainAckedReceiver reads a stream's receiver's sequence check every poll
+// until drainEnd (drainSeqCheck). Each read may take receiverReadLimit. When
+// the drain ends on a failed read, the receiver gets more tries (retryRead),
+// for afterDrainRetry at most and never past the run's deadline, before its
+// counts are taken as out of date. checked and err are as drainSeqCheck
+// returns them, after those tries. An interrupted run ends the drain with the
+// interrupt's error, and gets no more tries.
+func drainAckedReceiver(ctx context.Context, read func(ctx context.Context) (seqCheckResult, error), drainEnd, runDeadline time.Time, quiet, poll time.Duration) (seqCheckResult, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	check, checked, err := drainSeqCheck(ctx, func() (seqCheckResult, error) {
+		readCtx, cancel := context.WithTimeout(ctx, receiverReadLimit)
+		defer cancel()
+		return read(readCtx)
+	}, drainEnd, quiet, poll)
+	if err == nil || ctx.Err() != nil || !time.Now().Before(runDeadline) {
+		return check, checked, err
+	}
+	// The tries end at the run's deadline, and so does a try under way then.
+	tryCtx, cancel := context.WithDeadline(ctx, runDeadline)
+	defer cancel()
+	err = retryRead(tryCtx, afterDrainRetry, func(readCtx context.Context) error {
+		c, readErr := read(readCtx)
+		if readErr == nil {
+			check, checked = c, true
+		}
+		return readErr
+	})
+	return check, checked, err
 }

@@ -198,14 +198,20 @@ func judgeArrived(c arrivedCheck, arrived, compared int64) string {
 	return ""
 }
 
-// afterDrainRetry is how long a read of a receiver's counts at the end of the
-// drain, or after it, is tried again before the run gives up on it. A receiver
-// that does not answer for a few seconds is normal. afterDrainTry is the
-// longest one try may take, so a receiver that takes the connection and never
-// answers gets several tries too. Tests shorten both.
+// receiverReadLimit is the longest that one read of a receiver's counts may
+// take: its /metrics, /latency or /seqcheck. The receiver sorts every latency
+// sample it holds to answer /latency, and /metrics when it tracks sequence
+// numbers. That takes about 8 seconds at 30 million lines on 4 CPUs, and longer
+// while the receiver is still taking lines, so a read that is slow but answers
+// within this limit counts as read.
+//
+// afterDrainRetry is how long such a read at the end of the drain, or after it,
+// is tried again before the run gives up on it. A receiver that does not
+// answer for a few seconds is normal. With these two, a receiver that takes the
+// connection and never answers gets two tries. Tests shorten both.
 var (
-	afterDrainRetry = 10 * time.Second
-	afterDrainTry   = 3 * time.Second
+	receiverReadLimit = 20 * time.Second
+	afterDrainRetry   = 30 * time.Second
 )
 
 // readAfterDrain tries read until it succeeds or window has passed, and
@@ -215,15 +221,16 @@ func (sr *scenarioRun) readAfterDrain(window time.Duration, read func(ctx contex
 }
 
 // retryRead tries read until it succeeds or window has passed, and returns the
-// last error. Each try may take afterDrainTry at most, and the tries are a
-// second apart. parent ends the tries early.
+// last error. Each try may take receiverReadLimit at most, and the tries are a
+// second apart. A try that is under way when window ends may finish. parent
+// ends the tries early.
 func retryRead(parent context.Context, window time.Duration, read func(ctx context.Context) error) error {
 	if parent == nil {
 		parent = context.Background()
 	}
 	deadline := time.Now().Add(window)
 	for {
-		ctx, cancel := context.WithTimeout(parent, afterDrainTry)
+		ctx, cancel := context.WithTimeout(parent, receiverReadLimit)
 		err := read(ctx)
 		cancel()
 		if err == nil || !time.Now().Before(deadline) {
@@ -4193,12 +4200,16 @@ type scenarioRefusal struct {
 	least    int64
 }
 
-// refusedSoFar reads how many requests the receiver has refused so far.
+// refusedSoFar reads how many requests the receiver has refused so far,
+// within receiverClient's time limit.
 func refusedSoFar(rc scenarioReceiver) (int64, error) {
-	return refusedSoFarCtx(context.Background(), rc)
+	ctx, cancel := context.WithTimeout(context.Background(), receiverClient.Timeout)
+	defer cancel()
+	return refusedSoFarCtx(ctx, rc)
 }
 
-// refusedSoFarCtx is refusedSoFar with a context that can end the read.
+// refusedSoFarCtx is refusedSoFar within ctx, which must end the read
+// (receiverGetCtx).
 func refusedSoFarCtx(ctx context.Context, rc scenarioReceiver) (int64, error) {
 	var m struct {
 		Refused *int64 `json:"refused_requests"`
@@ -4279,19 +4290,27 @@ func receiverPost(port int, path string) error {
 	return nil
 }
 
-// receiverGetAt queries the receiver whose endpoints are on port.
+// receiverGetAt queries the receiver whose endpoints are on port, within
+// receiverClient's time limit.
 func receiverGetAt(port int, path string, out any) error {
-	return receiverGetCtx(context.Background(), port, path, out)
+	ctx, cancel := context.WithTimeout(context.Background(), receiverClient.Timeout)
+	defer cancel()
+	return receiverGetCtx(ctx, port, path, out)
 }
 
-// receiverGetCtx is receiverGetAt with a context that can end the read sooner
-// than the client's own timeout.
+// receiverCountClient makes the reads of receiverGetCtx. It has no time limit
+// of its own: each read's context sets one, so a read after the drain can take
+// the receiverReadLimit that a receiver with many lines needs.
+var receiverCountClient = &http.Client{}
+
+// receiverGetCtx queries the receiver whose endpoints are on port, within
+// ctx, which must end the read.
 func receiverGetCtx(ctx context.Context, port int, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://localhost:%d%s", port, path), nil)
 	if err != nil {
 		return err
 	}
-	resp, err := receiverClient.Do(req)
+	resp, err := receiverCountClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -4307,13 +4326,15 @@ func receiverGetCtx(ctx context.Context, port int, path string, out any) error {
 }
 
 // receiverSeqCheckAt asks the receiver on port which acknowledged lines it
-// got.
+// got, within receiverClient's time limit.
 func receiverSeqCheckAt(port int, acked map[string]int64) (seqCheckResult, error) {
-	return receiverSeqCheckCtx(context.Background(), port, acked)
+	ctx, cancel := context.WithTimeout(context.Background(), receiverClient.Timeout)
+	defer cancel()
+	return receiverSeqCheckCtx(ctx, port, acked)
 }
 
-// receiverSeqCheckCtx is receiverSeqCheckAt with a context that can end the
-// read.
+// receiverSeqCheckCtx is receiverSeqCheckAt within ctx, which must end the
+// read (receiverGetCtx).
 func receiverSeqCheckCtx(ctx context.Context, port int, acked map[string]int64) (seqCheckResult, error) {
 	keys := make([]string, 0, len(acked))
 	for k := range acked {

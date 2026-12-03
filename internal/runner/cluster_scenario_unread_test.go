@@ -24,13 +24,13 @@ func shortenAfterDrainRetry(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { afterDrainRetry = was })
 }
 
-// shortenAfterDrainTry makes one read after the drain give up after d, for the
-// length of the test.
-func shortenAfterDrainTry(t *testing.T, d time.Duration) {
+// shortenReceiverReadLimit makes one read of a receiver's counts give up after
+// d, for the length of the test.
+func shortenReceiverReadLimit(t *testing.T, d time.Duration) {
 	t.Helper()
-	was := afterDrainTry
-	afterDrainTry = d
-	t.Cleanup(func() { afterDrainTry = was })
+	was := receiverReadLimit
+	receiverReadLimit = d
+	t.Cleanup(func() { receiverReadLimit = was })
 }
 
 // portOf is the local port that a test server listens on.
@@ -247,7 +247,7 @@ func TestADrainThatEndsOnAFailedReadTriesTheReceiverAgain(t *testing.T) {
 // after the drain, not one try that lasts the whole wait.
 func TestAReceiverThatHangsGetsSeveralTriesAfterTheDrain(t *testing.T) {
 	shortenAfterDrainRetry(t, 3*time.Second)
-	shortenAfterDrainTry(t, 300*time.Millisecond)
+	shortenReceiverReadLimit(t, 300*time.Millisecond)
 	var reads atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if reads.Add(1) == 1 {
@@ -265,6 +265,32 @@ func TestAReceiverThatHangsGetsSeveralTriesAfterTheDrain(t *testing.T) {
 	sr.countPendingAfterDrain()
 	if len(sr.failures) != 0 {
 		t.Fatalf("failures %q, want the count read on the second try", sr.failures)
+	}
+	if p := sr.pending[0]; p.ArrivedLater == nil || *p.ArrivedLater != 40 {
+		t.Fatalf("arrived later %v, want 40", p.ArrivedLater)
+	}
+}
+
+// A receiver that answers slowly, as one with many lines does, counts as read
+// after the drain. Its answer takes longer than the 3 seconds that one try had
+// at first, and less than receiverReadLimit. The test keeps the default limits.
+func TestASlowReceiverCountsAsReadAfterTheDrain(t *testing.T) {
+	var reads atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(3500 * time.Millisecond):
+		}
+		_, _ = w.Write([]byte(`{"count": 140}`))
+	}))
+	t.Cleanup(srv.Close)
+	sr := &scenarioRun{ctx: context.Background(), recvPort: portOf(srv),
+		pending: []pendingCount{{Name: "pending_after_kill_2", Mark: "kill_2", Arrived: 100}}}
+	sr.countPendingAfterDrain()
+	if len(sr.failures) != 0 || reads.Load() != 1 {
+		t.Fatalf("failures %q after %d reads, want the slow answer read once", sr.failures, reads.Load())
 	}
 	if p := sr.pending[0]; p.ArrivedLater == nil || *p.ArrivedLater != 40 {
 		t.Fatalf("arrived later %v, want 40", p.ArrivedLater)
