@@ -131,7 +131,7 @@ func kafkaWorker(cfg config, connID int, produce func(value []byte, records int6
 	// sendLinesConn calls write(line) once per record; `line` carries a
 	// trailing '\n' and may alias a reused buffer (templateLine/seqBuf), so we
 	// copy the newline-trimmed record straight into the message buffer here.
-	_, _, err := sendLinesConn(cfg, connID, &sendClock{}, func(line []byte) error {
+	_, _, err := sendLinesConn(cfg, connID, 0, &sendClock{}, func(line []byte) error {
 		rec := bytes.TrimRight(line, "\r\n")
 		if inBatch == 0 && array {
 			buf.WriteByte('[')
