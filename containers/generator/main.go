@@ -529,7 +529,7 @@ func runUDP(cfg config, clock *sendClock) (int64, int64, error) {
 	if cfg.Duration > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(cfg.Duration + 5*time.Second))
 	}
-	return sendLinesConn(cfg, cfg.ConnOffset, clock, func(line []byte) error {
+	return sendLinesConn(cfg, cfg.ConnOffset, 0, clock, func(line []byte) error {
 		// Strip trailing newline so the datagram boundary frames the
 		// record (UDP is message-oriented; the receiver already knows
 		// where the record ends).
@@ -608,8 +608,11 @@ func runTCPSingle(cfg config, clock *sendClock) (int64, int64, error) {
 			}
 		}
 
+		// The new connection keeps the connection id, so it goes on numbering
+		// from the lines sent before it rather than from 0. Otherwise the
+		// receiver would count its lines as repeats of the earlier ones.
 		w := bufio.NewWriterSize(conn, 256*1024)
-		sent, bytes, werr := sendLinesConn(attempt, cfg.ConnOffset, clock, func(line []byte) error {
+		sent, bytes, werr := sendLinesConn(attempt, cfg.ConnOffset, totalSent, clock, func(line []byte) error {
 			_, e := w.Write(line)
 			return e
 		})
@@ -678,7 +681,7 @@ func runTCPParallel(cfg config, clock *sendClock) (int64, int64, error) {
 			defer conn.Close()
 
 			w := bufio.NewWriterSize(conn, 256*1024)
-			sent, bytes, err := sendLinesConn(cfg, id+cfg.ConnOffset, clock, func(line []byte) error {
+			sent, bytes, err := sendLinesConn(cfg, id+cfg.ConnOffset, 0, clock, func(line []byte) error {
 				_, werr := w.Write(line)
 				return werr
 			})
@@ -759,8 +762,10 @@ func sendWorkerReconnect(cfg config, id int, clock *sendClock, initialConn net.C
 			}
 		}
 
+		// Goes on numbering from the lines this worker sent before, as
+		// runTCPSingle does.
 		w := bufio.NewWriterSize(conn, 256*1024)
-		sent, bytes, werr := sendLinesConn(attempt, id, clock, func(line []byte) error {
+		sent, bytes, werr := sendLinesConn(attempt, id, totalSent, clock, func(line []byte) error {
 			_, e := w.Write(line)
 			return e
 		})
@@ -873,7 +878,7 @@ func runFileParallel(cfg config, clock *sendClock) (int64, int64, error) {
 		wg.Add(1)
 		go func(id int, w *bufio.Writer) {
 			defer wg.Done()
-			sent, bytesSent, werr := sendLinesConn(cfg, id, clock, func(line []byte) error {
+			sent, bytesSent, werr := sendLinesConn(cfg, id, 0, clock, func(line []byte) error {
 				_, e := w.Write(line)
 				return e
 			})
@@ -1105,12 +1110,14 @@ func runHTTPParallel(cfg config, clock *sendClock) (int64, int64, error) {
 
 // sendLines drives the core send loop, calling write(line) for each generated line.
 func sendLines(cfg config, clock *sendClock, write func([]byte) error) (int64, int64, error) {
-	return sendLinesConn(cfg, 0, clock, write)
+	return sendLinesConn(cfg, 0, 0, clock, write)
 }
 
 // sendLinesConn is like sendLines but tags sequenced lines with the connection id
-// so duplicates across connections can be distinguished.
-func sendLinesConn(cfg config, connID int, clock *sendClock, write func([]byte) error) (int64, int64, error) {
+// so duplicates across connections can be distinguished. It numbers sequenced
+// lines from firstSeq. A caller that reconnects under the same connection id
+// passes the number of lines it already sent, so that no number is used twice.
+func sendLinesConn(cfg config, connID int, firstSeq int64, clock *sendClock, write func([]byte) error) (int64, int64, error) {
 	// Sample-file replay: send the preloaded lines verbatim, cycling to reach
 	// TotalLines/Duration. Takes precedence over sequenced / timestamped
 	// synthesis — you can't inject SEQ= into a real CEF record without
@@ -1224,10 +1231,11 @@ func sendLinesConn(cfg config, connID int, clock *sendClock, write func([]byte) 
 			// json must stay well-formed, so embed the unique CONN/SEQ token
 			// inside the msg field rather than as a bare line prefix. Other
 			// formats use the in-place prefix-rewrite fast path.
+			seq := firstSeq + linesSent
 			if cfg.Format == "json" {
-				line = generateSequencedJSONLine(connID, linesSent, cfg.LineSize)
+				line = generateSequencedJSONLine(connID, seq, cfg.LineSize)
 			} else {
-				line = writeSequencedPrefix(seqBufs[linesSent%seqPadPool], connID, linesSent)
+				line = writeSequencedPrefix(seqBufs[linesSent%seqPadPool], connID, seq)
 			}
 		case linesSent%1000 == 0:
 			// Sample every 1000th line with a timestamp for latency measurement

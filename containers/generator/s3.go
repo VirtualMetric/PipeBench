@@ -83,7 +83,7 @@ func packLines(cfg config, connID int, clock *sendClock, linesPerObject int, flu
 	var inBuf int
 	var seq int64
 
-	sent, bytesSent, err := sendLinesConn(cfg, connID, clock, func(line []byte) error {
+	sent, bytesSent, err := sendLinesConn(cfg, connID, 0, clock, func(line []byte) error {
 		buf.Write(line)
 		inBuf++
 		if inBuf < linesPerObject {
