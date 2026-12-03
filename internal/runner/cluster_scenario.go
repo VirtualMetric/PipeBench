@@ -83,6 +83,10 @@ type scenarioMark struct {
 // pendingCount is one count_pending step: the lines sent before a mark that
 // were still on their way when the step ran.
 type pendingCount struct {
+	// Step is the index of the count_pending step in the case's steps.
+	Step int `json:"step"`
+	// Receiver is the receiver the step counts at: the case's first one.
+	Receiver   string    `json:"receiver,omitempty"`
 	Name       string    `json:"name"`
 	Mark       string    `json:"mark"`
 	SentBefore time.Time `json:"sent_before"`
@@ -91,8 +95,10 @@ type pendingCount struct {
 	Arrived int64 `json:"arrived_at_step"`
 	// ArrivedLater is how many more arrived after the step, counted after
 	// the drain: the lines that were still on their way at the step. It is
-	// nil when the count after the drain could not be read.
+	// nil when the count after the drain could not be read, and Unread then
+	// says why.
 	ArrivedLater *int64 `json:"arrived_later,omitempty"`
+	Unread       string `json:"unread,omitempty"`
 	// Min is the fewest lines sent before the mark that must have reached the
 	// receiver only after the step (the step's min): lines still on their way,
 	// in the cluster or in the client. Soft makes a count below it a note.
@@ -100,15 +106,28 @@ type pendingCount struct {
 	Soft bool   `json:"soft,omitempty"`
 }
 
-// judgePending returns why a count_pending count is below the step's min, or
-// "". A count that could not be finished is below any min: the case can't say
-// that the records it needed were there.
+// judgePending returns why a count_pending count fails the run, or "". A count
+// that could not be read after the drain fails it, with or without a min: the
+// run can't say how many lines were still on their way at the step, and a case
+// with a min can't say that the records it needed were there. A count below
+// the step's min fails it too.
 func judgePending(p pendingCount) string {
+	if p.ArrivedLater == nil {
+		at := "the receiver"
+		if p.Receiver != "" {
+			at = "receiver " + p.Receiver
+		}
+		reason := fmt.Sprintf("step %d (count_pending %s): could not read the counts of %s after the drain, so the lines still on their way at the step were not counted", p.Step, p.Name, at)
+		if p.Min != nil {
+			reason += fmt.Sprintf(" and min %d is not known to hold", *p.Min)
+		}
+		if p.Unread != "" {
+			reason += ": " + p.Unread
+		}
+		return reason
+	}
 	if p.Min == nil {
 		return ""
-	}
-	if p.ArrivedLater == nil {
-		return fmt.Sprintf("%s: the lines still on their way at the step could not be counted after the drain, so min %d is not known to hold", p.Name, *p.Min)
 	}
 	if *p.ArrivedLater < *p.Min {
 		return fmt.Sprintf("%s: %d lines sent before mark %q were still on their way at the step, in the cluster or in the client, fewer than min %d",
@@ -179,16 +198,41 @@ func judgeArrived(c arrivedCheck, arrived, compared int64) string {
 	return ""
 }
 
+// afterDrainRetry is how long a read of a receiver's counts after the drain is
+// tried again before the run gives up on it. A receiver that does not answer
+// for a few seconds is normal. Tests shorten it.
+var afterDrainRetry = 10 * time.Second
+
+// readAfterDrain tries read once a second until it succeeds or afterDrainRetry
+// has passed, and returns the last error.
+func (sr *scenarioRun) readAfterDrain(read func() error) error {
+	deadline := time.Now().Add(afterDrainRetry)
+	for {
+		err := read()
+		if err == nil || !time.Now().Before(deadline) {
+			return err
+		}
+		if sleepErr := sleepCtx(sr.ctx, min(time.Second, time.Until(deadline))); sleepErr != nil {
+			return err
+		}
+	}
+}
+
 // countPendingAfterDrain counts each count_pending step again, now that every
 // line that will arrive has arrived: the lines that arrived after the step
-// were still on their way when it ran. A count below the step's min fails the
-// run, or is a note when the step is soft.
+// were still on their way when it ran. A count that can't be read, or that is
+// below the step's min, fails the run, or is a note when the step is soft.
 func (sr *scenarioRun) countPendingAfterDrain() {
 	for i := range sr.pending {
 		p := &sr.pending[i]
-		ls, err := sr.receiverLatency(time.Time{}, p.SentBefore)
+		var ls latencyStats
+		err := sr.readAfterDrain(func() error {
+			var err error
+			ls, err = sr.receiverLatency(time.Time{}, p.SentBefore)
+			return err
+		})
 		if err != nil {
-			sr.notes = append(sr.notes, fmt.Sprintf("count_pending %s: could not read the receiver's counts after the drain, so it has no count: %v", p.Name, err))
+			p.Unread = err.Error()
 			fmt.Printf("  %s: could not be counted after the drain (%v)\n", p.Name, err)
 		} else {
 			later := arrivedSince(p.Arrived, int64(ls.Count))
@@ -1147,7 +1191,8 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 		var last time.Time
 		var after int64
 		for {
-			if tl, err := sr.receiverTimeline(); err == nil {
+			tl, readErr := sr.receiverTimeline()
+			if readErr == nil {
 				last, after = arrivalsAfter(tl, since)
 				if time.Since(last) >= hold {
 					stoppedMs := max(last.Sub(since).Milliseconds(), 0)
@@ -1158,6 +1203,11 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 			}
 			if time.Now().After(deadline) {
 				sr.recordCount(st.Record, "_lines_after", after)
+				// The last read failed, so whatever came before it is out of
+				// date: the run can't tell whether deliveries stopped.
+				if readErr != nil {
+					return false, fmt.Sprintf("could not read the arrivals at %s, so it is not known whether deliveries stopped: %v", sr.firstReceiver().describe(), readErr), nil
+				}
 				return false, fmt.Sprintf("lines kept arriving: %d since the disruption, the last %s ago", after, fmtMs(time.Since(last).Milliseconds())), nil
 			}
 			if err := sleepCtx(sr.ctx, time.Second); err != nil {
@@ -1344,11 +1394,12 @@ func (sr *scenarioRun) doStep(i int, st config.ScenarioStep, rep *scenarioStepRe
 		if !ok {
 			return false, fmt.Sprintf("no mark %q was set before this step", st.SentBefore), nil
 		}
+		rc := sr.firstReceiver()
 		ls, err := sr.receiverLatency(time.Time{}, before)
 		if err != nil {
-			return false, fmt.Sprintf("could not read the receiver's counts: %v", err), nil
+			return false, fmt.Sprintf("could not read the counts of %s: %v", rc.describe(), err), nil
 		}
-		sr.pending = append(sr.pending, pendingCount{Name: st.Record, Mark: st.SentBefore, SentBefore: before, CountedAt: time.Now(), Arrived: int64(ls.Count), Min: st.Min, Soft: st.Soft})
+		sr.pending = append(sr.pending, pendingCount{Step: i, Receiver: rc.ID, Name: st.Record, Mark: st.SentBefore, SentBefore: before, CountedAt: time.Now(), Arrived: int64(ls.Count), Min: st.Min, Soft: st.Soft})
 		return true, fmt.Sprintf("%d lines sent before mark %q had arrived; the ones still on their way are counted after the drain", ls.Count, st.SentBefore), nil
 
 	case "wait_stable":
@@ -2751,13 +2802,18 @@ type receiverResult struct {
 	ID string `json:"id"`
 	// Checked is false when the receiver never answered the sequence check,
 	// so that its loss is unknown.
-	Checked    bool  `json:"checked"`
-	Received   int64 `json:"received"`
-	CutLines   int64 `json:"cut_lines"`
-	Unique     int64 `json:"unique"`
-	Missing    int64 `json:"missing"`
-	Duplicates int64 `json:"duplicates"`
-	Extra      int64 `json:"extra"`
+	Checked bool `json:"checked"`
+	// Unread is set when the receiver answered the sequence check during the
+	// drain but stopped answering before the drain ended. The counts here are
+	// then from its last answer, and the run fails because its loss is
+	// unknown.
+	Unread     string `json:"unread,omitempty"`
+	Received   int64  `json:"received"`
+	CutLines   int64  `json:"cut_lines"`
+	Unique     int64  `json:"unique"`
+	Missing    int64  `json:"missing"`
+	Duplicates int64  `json:"duplicates"`
+	Extra      int64  `json:"extra"`
 	// Repeats are the duplicates that the subject delivered twice, and
 	// Resends those that the client sent again, when the generator marks its
 	// tries (TriesMarked). Without marks, both are 0.
@@ -2804,10 +2860,18 @@ func (rc scenarioReceiver) describe() string {
 
 // drainReceiver reads receiver rc's sequence check every 2 seconds,
 // until every acknowledged line arrived there, or nothing new arrived for the
-// case's quiet time, until deadline (drainSeqCheck).
-func (sr *scenarioRun) drainReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (seqCheckResult, bool, error) {
-	return drainSeqCheck(sr.ctx, func() (seqCheckResult, error) { return receiverSeqCheckAt(rc.Port, acked) },
-		deadline, sr.sc.DrainQuietOrDefault(), 2*time.Second)
+// case's quiet time, until deadline (drainSeqCheck). It also returns when the
+// receiver last answered.
+func (sr *scenarioRun) drainReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (seqCheckResult, bool, time.Time, error) {
+	var answered time.Time
+	check, checked, err := drainSeqCheck(sr.ctx, func() (seqCheckResult, error) {
+		c, err := receiverSeqCheckAt(rc.Port, acked)
+		if err == nil {
+			answered = time.Now()
+		}
+		return c, err
+	}, deadline, sr.sc.DrainQuietOrDefault(), 2*time.Second)
+	return check, checked, answered, err
 }
 
 // describeMissing lists missing ranges of SEQs, each with when the lines around
@@ -2835,20 +2899,37 @@ func describeMissing(ranges, sentNs [][2]int64) string {
 // every acknowledged line arrived there, or nothing new arrives for the
 // case's quiet time (drain_quiet_seconds, 30 seconds by default), until the
 // deadline. A receiver that never answers is a failure: a zero count would
-// pass max_loss on a check that never ran.
+// pass max_loss on a check that never ran. So is one that stopped answering
+// before the drain ended: its last answer leaves out what arrived after it,
+// such as the repeats that max_repeats judges.
 func (sr *scenarioRun) checkReceiver(rc scenarioReceiver, acked map[string]int64, deadline time.Time) (receiverResult, error) {
-	check, checked, err := sr.drainReceiver(rc, acked, deadline)
+	check, checked, answered, err := sr.drainReceiver(rc, acked, deadline)
 	if sr.ctx.Err() != nil {
 		return receiverResult{}, fmt.Errorf("interrupted: %w", sr.ctx.Err())
 	}
 	res := receiverResult{ID: rc.ID, Checked: checked, SeqCheck: &check,
 		Unique: check.Unique, Missing: check.Missing, Duplicates: check.Duplicates, Extra: check.Extra, CutLines: check.Cut,
 		Repeats: check.Repeats, Resends: check.Resends, TriesMarked: check.TriesMarked}
-	if !checked {
+	switch {
+	case !checked:
 		sr.failures = append(sr.failures, fmt.Sprintf("%s never answered the sequence check, so loss is unknown: %v", rc.describe(), err))
+	case err != nil:
+		at := answered.UTC().Format("15:04:05.000")
+		res.Unread = fmt.Sprintf("the counts are from its last answer at %s UTC, and it did not answer after that: %v", at, err)
+		sr.failures = append(sr.failures, fmt.Sprintf("%s last answered the sequence check at %s UTC and stopped answering before the drain ended, so its loss is unknown: %v",
+			rc.describe(), at, err))
+		fmt.Printf("  %s stopped answering before the drain ended. Its counts below are from its last answer at %s UTC (%v)\n", rc.describe(), at, err)
 	}
-	if m, err := sr.r.queryReceiverMetrics(rc.Port, 10*time.Second); err == nil {
+	// The loss and the repeats come from the sequence check above. This is the
+	// count of every line that arrived, which the report shows and no limit
+	// judges, so a receiver that answered the sequence check and not this gets
+	// a note.
+	m, metricsErr := sr.r.queryReceiverMetrics(rc.Port, 10*time.Second)
+	switch {
+	case metricsErr == nil:
 		res.Received = m.LinesReceived
+	case checked && err == nil:
+		sr.notes = append(sr.notes, fmt.Sprintf("could not read how many lines %s received after the drain, so the report shows 0: %v", rc.describe(), metricsErr))
 	}
 	at := ""
 	if rc.ID != "" {
@@ -3248,6 +3329,13 @@ func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool
 // checked is false when no read succeeded at all, and err is then the last
 // error. The loss of such a run is unknown, not zero.
 //
+// A read that fails is tried again at the next poll, so a receiver that does
+// not answer for a few seconds is no problem. But when the deadline comes and
+// the last read failed, err is that read's error, even if an earlier read
+// succeeded. The check is then out of date: lines and repeats that arrived
+// after it are not in it, so the caller must not judge it as the receiver's
+// final count.
+//
 // When the lines carry try marks, the case counts the subject's repeats, and a
 // repeat can arrive after the last acknowledged line has: a retry stream that
 // waits, or a receiver that reads its destination once a poll. So then the
@@ -3261,7 +3349,7 @@ func drainSeqCheck(ctx context.Context, read func() (seqCheckResult, error), dea
 	for {
 		c, readErr := read()
 		if readErr == nil {
-			check, checked = c, true
+			check, checked, err = c, true, nil
 			if c.Missing == 0 {
 				if !c.TriesMarked {
 					return check, true, nil
@@ -3284,9 +3372,6 @@ func drainSeqCheck(ctx context.Context, read func() (seqCheckResult, error), dea
 			err = readErr
 		}
 		if time.Now().After(deadline) {
-			if checked {
-				err = nil
-			}
 			return check, checked, err
 		}
 		if sleepErr := sleepCtx(ctx, poll); sleepErr != nil {
@@ -4019,6 +4104,16 @@ func (sr *scenarioRun) receiverGet(path string, out any) error {
 	return receiverGetAt(sr.recvPort, path, out)
 }
 
+// firstReceiver is the receiver on recvPort, the case's first one: the
+// receiver that count_pending, expect_delivery_stops, the timeline and the
+// latencies read.
+func (sr *scenarioRun) firstReceiver() scenarioReceiver {
+	if len(sr.receivers) > 0 {
+		return sr.receivers[0]
+	}
+	return scenarioReceiver{Port: sr.recvPort}
+}
+
 // scenarioRefusal is a receiver_refuse step: the receiver it asked to refuse,
 // how many requests that receiver had refused before, and the fewest it must
 // refuse during the step's refusal.
@@ -4148,7 +4243,7 @@ func (sr *scenarioRun) receiverLatency(from, to time.Time) (latencyStats, error)
 // receiversWithoutDelivery names the receivers that have not yet got
 // deliveryLines lines sent from from on: "the receiver" in a case with one, and
 // "receiver <id>" for each one of several. A receiver that does not answer is
-// named too.
+// named too, and the name says that its counts could not be read.
 func (sr *scenarioRun) receiversWithoutDelivery(from time.Time) []string {
 	recvs := sr.receivers
 	if len(recvs) == 0 {
@@ -4157,7 +4252,10 @@ func (sr *scenarioRun) receiversWithoutDelivery(from time.Time) []string {
 	var waiting []string
 	for _, rc := range recvs {
 		var ls latencyStats
-		if err := receiverGetAt(rc.Port, latencyPath(from, time.Time{}), &ls); err != nil || ls.Count < deliveryLines {
+		switch err := receiverGetAt(rc.Port, latencyPath(from, time.Time{}), &ls); {
+		case err != nil:
+			waiting = append(waiting, fmt.Sprintf("%s (its counts could not be read: %v)", rc.describe(), err))
+		case ls.Count < deliveryLines:
 			waiting = append(waiting, rc.describe())
 		}
 	}

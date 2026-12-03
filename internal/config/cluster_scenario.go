@@ -509,7 +509,9 @@ type ScenarioStep struct {
 	// counts the acknowledged lines sent before that mark that have not
 	// reached the receiver when the step runs, and that arrive later. For
 	// example, records that killed nodes still held on their own disks,
-	// counted just before the nodes start again.
+	// counted just before the nodes start again. The run counts again after
+	// the drain. If it can't read the receiver's counts then, the run fails,
+	// whether or not the step sets a min. A soft step makes that a note.
 	SentBefore string `yaml:"sent_before"`
 
 	// SentAfter names an earlier mark for an expect_arrived step, which

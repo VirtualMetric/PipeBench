@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -71,7 +72,8 @@ func TestCountPendingHoldsItsMin(t *testing.T) {
 
 	// a receiver that can't be read leaves a count with a min unknown, which
 	// fails the run: the case can't say that what it needed was there
-	sr := &scenarioRun{recvPort: closedPort(t), pending: []pendingCount{{Name: "pending_after_kill_2", Mark: "kill_2", Min: &one}}}
+	shortenAfterDrainRetry(t, 50*time.Millisecond)
+	sr := &scenarioRun{ctx: context.Background(), recvPort: closedPort(t), pending: []pendingCount{{Name: "pending_after_kill_2", Mark: "kill_2", Min: &one}}}
 	sr.countPendingAfterDrain()
 	if len(sr.failures) != 1 || !strings.Contains(sr.failures[0], "min 1 is not known to hold") {
 		t.Fatalf("failures %q, want the count that could not be finished", sr.failures)

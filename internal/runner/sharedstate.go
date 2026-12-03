@@ -1644,6 +1644,13 @@ func (run *ssRun) checkAckedStream(st config.SharedStateStream, genOut string, p
 		run.fail("stream %s: the receiver did not answer the sequence check, so the loss is unknown: %v", st.StreamName(), err)
 		return nil
 	}
+	// A receiver that answered once and then stopped before the drain ended
+	// gave counts that leave out whatever arrived after its last answer. An
+	// interrupted run ends the drain with the interrupt's error instead.
+	if err != nil && run.r.ctx.Err() == nil {
+		run.fail("stream %s: receiver %s stopped answering the sequence check before the drain ended, so the loss is unknown: %v", st.StreamName(), st.Receiver, err)
+		return nil
+	}
 	got := ssStreamCounts{Received: received, Unique: check.Unique, Duplicates: check.Duplicates, Unparsed: check.Unparsed, Cut: check.Cut}
 	counts := map[string]any{
 		"sent": sent, "confirmed": gen.Ack.LinesAcked, "unconfirmed": gen.Ack.LinesUnacked,

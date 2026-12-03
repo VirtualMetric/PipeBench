@@ -89,7 +89,7 @@ func (run *ssRun) pauseStore() {
 			break
 		}
 	}
-	during := run.streamCounts()
+	during, duringUnread := run.streamCounts()
 	if confirmFrom != nil {
 		run.judgeOutageConfirms(confirmFrom, run.readOutageConfirms())
 	} else if slices.ContainsFunc(run.ss.Streams, func(st config.SharedStateStream) bool { return st.MaxConfirmedDuringOutage != nil }) {
@@ -110,7 +110,7 @@ func (run *ssRun) pauseStore() {
 	run.measures["outage_to"] = resumed.UTC()
 	run.measures["outage_health"] = health
 	fmt.Printf("    /health while the store was away: %v\n", health)
-	run.judgeOutageStreams(base, during, resumed)
+	run.judgeOutageStreams(base, during, duringUnread, resumed)
 
 	run.recoverAfterOutage(paused, resumed, "")
 
@@ -304,7 +304,7 @@ func (run *ssRun) isolateReplica() {
 			break
 		}
 	}
-	during := run.streamCounts()
+	during, duringUnread := run.streamCounts()
 	if err := exec.Command("docker", "network", "connect", network, rep.Container).Run(); err != nil {
 		run.fail("docker network connect %s: %v", rep.Service, err)
 		return
@@ -313,7 +313,7 @@ func (run *ssRun) isolateReplica() {
 	run.measures["outage_to"] = back.UTC()
 	run.measures["isolated_health"] = statuses
 	fmt.Printf("    /health of %s while it was cut off: %v\n", rep.Service, statuses)
-	run.judgeOutageStreams(base, during, back)
+	run.judgeOutageStreams(base, during, duringUnread, back)
 
 	run.recoverAfterOutage(cut, back, rep.Container)
 	takeovers, _ := run.measures["outage_takeover_seconds"].(map[string]float64)
@@ -421,16 +421,11 @@ func (run *ssRun) recoverAfterOutage(from, to time.Time, victim string) {
 	}
 	// Delivery must resume too: every stream that still sends must grow.
 	if settled {
-		before := run.streamCounts()
+		before, beforeUnread := run.streamCounts()
 		if sleepCtx(run.r.ctx, 20*time.Second) == nil {
-			after := run.streamCounts()
-			for _, st := range run.ss.Streams {
-				if st.ExpectNothing {
-					continue
-				}
-				if after[st.StreamName()] <= before[st.StreamName()] && run.generatorRunning(st.Generator) {
-					run.fail("stream %s did not resume after the outage: no record arrived in 20s while its generator sent", st.StreamName())
-				}
+			after, afterUnread := run.streamCounts()
+			for _, why := range resumeProblems(run.ss.Streams, before, beforeUnread, after, afterUnread, run.generatorRunning) {
+				run.fail("%s", why)
 			}
 		}
 	}
@@ -450,11 +445,41 @@ func (run *ssRun) recoverAfterOutage(from, to time.Time, victim string) {
 	run.checkHealthAll("after")
 }
 
+// resumeProblems judges that delivery resumed after an outage: every stream
+// that may get records, and whose generator still runs, must have more records
+// at its receiver after a wait than before it. A stream whose count could not
+// be read before or after the wait fails too, because it is not known whether
+// its records arrive. Before, such a count was taken as 0, so a stream unread
+// before the wait passed on every record it had ever got. sending says whether
+// a generator still runs.
+func resumeProblems(streams []config.SharedStateStream, before map[string]int64, beforeUnread map[string]error,
+	after map[string]int64, afterUnread map[string]error, sending func(generator string) bool) []string {
+	var out []string
+	for _, st := range streams {
+		name := st.StreamName()
+		grew := beforeUnread[name] == nil && afterUnread[name] == nil && after[name] > before[name]
+		if st.ExpectNothing || grew || !sending(st.Generator) {
+			continue
+		}
+		switch {
+		case beforeUnread[name] != nil:
+			out = append(out, fmt.Sprintf("stream %s: its count could not be read once the replicas settled after the outage, so it is not known whether delivery resumed: %v", name, beforeUnread[name]))
+		case afterUnread[name] != nil:
+			out = append(out, fmt.Sprintf("stream %s: its count could not be read 20s after the replicas settled, so it is not known whether delivery resumed: %v", name, afterUnread[name]))
+		default:
+			out = append(out, fmt.Sprintf("stream %s did not resume after the outage: no record arrived in 20s while its generator sent", name))
+		}
+	}
+	return out
+}
+
 // judgeOutageStreams fails the case for an outage stream that stopped
 // arriving during the outage. It judges the growth from the baseline, taken
 // 15 seconds into the outage, to the outage's end: records sent before the
-// outage began may still be on their way in its first seconds.
-func (run *ssRun) judgeOutageStreams(base *outageBaseline, during map[string]int64, ended time.Time) {
+// outage began may still be on their way in its first seconds. An outage
+// stream whose count could not be read at either end fails the case too.
+// duringUnread says why a stream has no count at the end.
+func (run *ssRun) judgeOutageStreams(base *outageBaseline, during map[string]int64, duringUnread map[string]error, ended time.Time) {
 	if base.counts == nil {
 		// The outage ended before its baseline was due: there is no window to
 		// judge. Validation refuses outage_streams with such a short outage.
@@ -462,10 +487,20 @@ func (run *ssRun) judgeOutageStreams(base *outageBaseline, during map[string]int
 	}
 	window := ended.Sub(base.at)
 	growth := outageGrowth(base.counts, during)
+	// A stream with a count at only one end has no growth.
+	for name := range growth {
+		if _, ok := base.counts[name]; !ok {
+			delete(growth, name)
+		}
+	}
 	run.measures["outage_stream_growth"] = growth
 	run.measures["outage_stream_window_seconds"] = window.Seconds()
 	fmt.Printf("    records that arrived in the last %s of the outage: %v\n", window.Round(time.Second), growth)
 	for _, name := range run.ss.OutageStreams {
+		if why := unreadOutageStream(name, base, duringUnread); why != "" {
+			run.fail("%s", why)
+			continue
+		}
 		if why := outageShortfall(name, growth[name], window, run.streamPace(name)); why != "" {
 			run.fail("%s", why)
 		}
@@ -519,23 +554,40 @@ func (run *ssRun) streamPace(name string) float64 {
 const outageBaselineDelay = 15 * time.Second
 
 // outageBaseline is the count of each stream, taken once outageBaselineDelay
-// into an outage.
+// into an outage. unread says why a stream whose receiver could not be read
+// then has no count.
 type outageBaseline struct {
 	began  time.Time
 	at     time.Time
 	counts map[string]int64
+	unread map[string]error
 }
 
 func newOutageBaseline(began time.Time) *outageBaseline { return &outageBaseline{began: began} }
 
 // take counts the streams with count once the delay has passed, and only
 // once.
-func (b *outageBaseline) take(count func() map[string]int64) {
+func (b *outageBaseline) take(count func() (map[string]int64, map[string]error)) {
 	if b.counts != nil || time.Since(b.began) < outageBaselineDelay {
 		return
 	}
 	b.at = time.Now()
-	b.counts = count()
+	b.counts, b.unread = count()
+}
+
+// unreadOutageStream says why an outage stream can't be judged: its
+// receiver's count could not be read at the baseline or at the end of the
+// outage. It returns "" when both counts were read. Before, a count that could
+// not be read was taken as 0, so a stream unread at the baseline passed on
+// every record it had ever got.
+func unreadOutageStream(name string, base *outageBaseline, duringUnread map[string]error) string {
+	if err := base.unread[name]; err != nil {
+		return fmt.Sprintf("stream %s: its count could not be read %s into the outage, so it is not known whether records kept arriving during the outage: %v", name, outageBaselineDelay, err)
+	}
+	if err := duringUnread[name]; err != nil {
+		return fmt.Sprintf("stream %s: its count could not be read at the end of the outage, so it is not known whether records kept arriving during the outage: %v", name, err)
+	}
+	return ""
 }
 
 // outageGrowth is how many records each stream gained between two counts.
@@ -547,16 +599,21 @@ func outageGrowth(before, after map[string]int64) map[string]int64 {
 	return growth
 }
 
-// streamCounts returns how many records each stream's receiver holds.
-func (run *ssRun) streamCounts() map[string]int64 {
+// streamCounts returns how many records each stream's receiver holds. A
+// stream whose receiver did not answer within 5 seconds has no count, and
+// unread says why, by stream name. Its count is not known, which is not 0.
+func (run *ssRun) streamCounts() (counts map[string]int64, unread map[string]error) {
 	ports := run.orch.ReceiverMetricsPorts()
-	out := map[string]int64{}
+	counts, unread = map[string]int64{}, map[string]error{}
 	for _, st := range run.ss.Streams {
-		if m, err := run.r.queryReceiverMetrics(ports[st.Receiver], 5*time.Second); err == nil {
-			out[st.StreamName()] = m.LinesReceived
+		m, err := run.r.queryReceiverMetrics(ports[st.Receiver], 5*time.Second)
+		if err != nil {
+			unread[st.StreamName()] = fmt.Errorf("receiver %s: %w", st.Receiver, err)
+			continue
 		}
+		counts[st.StreamName()] = m.LinesReceived
 	}
-	return out
+	return counts, unread
 }
 
 // generatorRunning reports whether a generator's container still runs.
@@ -1087,13 +1144,13 @@ func (run *ssRun) linkOutage(what string, faults map[linkKey]linkFault) (from, t
 			break
 		}
 	}
-	during := run.streamCounts()
+	during, duringUnread := run.streamCounts()
 	restore()
 	to = time.Now()
 	run.measures["outage_to"] = to.UTC()
 	run.measures["outage_health"] = health
 	fmt.Printf("    /health during the outage: %v\n", health)
-	run.judgeOutageStreams(base, during, to)
+	run.judgeOutageStreams(base, during, duringUnread, to)
 	return from, to, true
 }
 
@@ -1695,6 +1752,7 @@ func (run *ssRun) scaleBacklog() {
 		return shares[loadedName].Local > 0 && len(scaleShortfalls(loadedName, want(), running())) == 0
 	}
 	deadline := earliest(time.Now().Add(30*time.Second), run.deadline)
+	lastErr := map[string]error{}
 	for {
 		for _, rep := range run.replicas {
 			if !run.running[rep.N] {
@@ -1703,6 +1761,7 @@ func (run *ssRun) scaleBacklog() {
 			s, err := run.scaleOf(rep.N)
 			if err != nil {
 				run.note("/scale of %s: %v", rep.Service, err)
+				lastErr[rep.Service] = err
 				continue
 			}
 			last[rep.Service] = s
@@ -1711,6 +1770,13 @@ func (run *ssRun) scaleBacklog() {
 		if met() || time.Now().After(deadline) || sleepCtx(run.r.ctx, 5*time.Second) != nil {
 			break
 		}
+	}
+	// A replica that never answered has no backlog to judge. Judged with the
+	// others, its missing answer would read as a backlog of 0.
+	judged := running()
+	unread := scaleUnread(slices.Sorted(maps.Keys(judged)), last, lastErr)
+	for name := range unread {
+		delete(judged, name)
 	}
 	loadedLocal := shares[loadedName].Local
 	highest := map[string]int64{}
@@ -1723,13 +1789,34 @@ func (run *ssRun) scaleBacklog() {
 		fmt.Printf("    /scale %s: backlog total %d (highest %d), local %d (highest %d), beyond its own %d (highest %d), unacked %d, members %d, coordination %q, pressure %d\n",
 			name, s.Backlog.Total, sh.Total, s.Backlog.Local, sh.Local, s.Backlog.Total-s.Backlog.Local, sh.Beyond, s.Backlog.Unacked, s.Members, s.Coordination, s.Pressure)
 	}
+	for _, name := range slices.Sorted(maps.Keys(unread)) {
+		run.fail("%s", unread[name])
+	}
+	if _, ok := unread[loadedName]; ok {
+		return
+	}
 	if loadedLocal <= 0 {
 		run.fail("scale_backlog: %s reports no backlog of its own after its receiver was paused for %s", loadedName, pause)
 		return
 	}
-	for _, why := range scaleShortfalls(loadedName, want(), running()) {
+	for _, why := range scaleShortfalls(loadedName, want(), judged) {
 		run.fail("%s", why)
 	}
+}
+
+// scaleUnread says, for each of the replicas named that never answered /scale
+// in any read of scale_backlog, why the action fails: its backlog count could
+// not be read. answered holds the replicas that answered at least once, and
+// lastErr each replica's last error.
+func scaleUnread(names []string, answered map[string]ssScale, lastErr map[string]error) map[string]string {
+	out := map[string]string{}
+	for _, name := range names {
+		if _, ok := answered[name]; ok {
+			continue
+		}
+		out[name] = fmt.Sprintf("scale_backlog: /scale on %s never answered, so its backlog count is not known: %v", name, lastErr[name])
+	}
+	return out
 }
 
 // scaleShare is what one replica reported on /scale over the reads of

@@ -293,7 +293,9 @@ func TestDrainSeqCheckNeverAnswered(t *testing.T) {
 
 // TestDrainSeqCheckKeepsLastAnswer checks that a drain returns the last
 // check that succeeded, even when later reads fail, and stops as soon as
-// nothing is missing.
+// nothing is missing. When the last read before the deadline failed, the
+// drain also returns that read's error, because the check it hands back is
+// out of date.
 func TestDrainSeqCheckKeepsLastAnswer(t *testing.T) {
 	answers := []struct {
 		c   seqCheckResult
@@ -314,12 +316,31 @@ func TestDrainSeqCheckKeepsLastAnswer(t *testing.T) {
 		t.Fatalf("drain = %+v %v %v, want the final complete check", c, checked, err)
 	}
 
-	// A read that fails after a good one leaves the good one in place.
+	// A read that fails after a good one leaves the good one in place, and
+	// the error says that the receiver stopped answering before the drain
+	// ended. Before, the error was dropped, and the run judged the old check
+	// as the receiver's final count.
 	i = 0
 	answers = answers[:2]
 	c, checked, err = drainSeqCheck(context.Background(), read, time.Now().Add(20*time.Millisecond), time.Minute, time.Millisecond)
+	if !checked || err == nil || err.Error() != "timeout" || c.Missing != 5 {
+		t.Fatalf("drain = %+v %v %v, want the earlier good check and the last read's error", c, checked, err)
+	}
+
+	// A read that fails and then succeeds again is no problem: the error
+	// goes once a read succeeds.
+	answers = []struct {
+		c   seqCheckResult
+		err error
+	}{
+		{seqCheckResult{Missing: 5, ReceivedAcked: 95}, nil},
+		{seqCheckResult{}, errors.New("timeout")},
+		{seqCheckResult{Missing: 5, ReceivedAcked: 95}, nil},
+	}
+	i = 0
+	c, checked, err = drainSeqCheck(context.Background(), read, time.Now().Add(20*time.Millisecond), time.Minute, time.Millisecond)
 	if !checked || err != nil || c.Missing != 5 {
-		t.Fatalf("drain = %+v %v %v, want the earlier good check", c, checked, err)
+		t.Fatalf("drain = %+v %v %v, want the last check with no error", c, checked, err)
 	}
 }
 
