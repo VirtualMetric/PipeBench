@@ -237,7 +237,10 @@ func TestJudgeStream(t *testing.T) {
 
 func TestOutageBaseline(t *testing.T) {
 	calls := 0
-	count := func() map[string]int64 { calls++; return map[string]int64{"syslog": 1304} }
+	count := func() (map[string]int64, map[string]error) {
+		calls++
+		return map[string]int64{"syslog": 1304}, nil
+	}
 
 	early := newOutageBaseline(time.Now())
 	early.take(count)
