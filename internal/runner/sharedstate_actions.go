@@ -1771,13 +1771,6 @@ func (run *ssRun) scaleBacklog() {
 			break
 		}
 	}
-	// A replica that never answered has no backlog to judge. Judged with the
-	// others, its missing answer would read as a backlog of 0.
-	judged := running()
-	unread := scaleUnread(slices.Sorted(maps.Keys(judged)), last, lastErr)
-	for name := range unread {
-		delete(judged, name)
-	}
 	loadedLocal := shares[loadedName].Local
 	highest := map[string]int64{}
 	for name, sh := range shares {
@@ -1789,19 +1782,36 @@ func (run *ssRun) scaleBacklog() {
 		fmt.Printf("    /scale %s: backlog total %d (highest %d), local %d (highest %d), beyond its own %d (highest %d), unacked %d, members %d, coordination %q, pressure %d\n",
 			name, s.Backlog.Total, sh.Total, s.Backlog.Local, sh.Local, s.Backlog.Total-s.Backlog.Local, sh.Beyond, s.Backlog.Unacked, s.Members, s.Coordination, s.Pressure)
 	}
-	for _, name := range slices.Sorted(maps.Keys(unread)) {
-		run.fail("%s", unread[name])
-	}
-	if _, ok := unread[loadedName]; ok {
-		return
-	}
-	if loadedLocal <= 0 {
-		run.fail("scale_backlog: %s reports no backlog of its own after its receiver was paused for %s", loadedName, pause)
-		return
-	}
-	for _, why := range scaleShortfalls(loadedName, want(), judged) {
+	for _, why := range scaleVerdict(loadedName, slices.Sorted(maps.Keys(running())), last, shares, lastErr, run.ss.ScaleMinShareOrDefault(), pause) {
 		run.fail("%s", why)
 	}
+}
+
+// scaleVerdict judges what scale_backlog read. running names the replicas that
+// run, last holds each one's last answer, shares what each one reported over
+// the reads, and lastErr each one's last error. A replica that never answered
+// fails by name, and is left out of the shortfalls, which would read its
+// missing answer as a backlog of 0. When the loaded replica never answered,
+// there is no backlog to share, and nothing else is judged.
+func scaleVerdict(loaded string, running []string, last map[string]ssScale, shares map[string]scaleShare, lastErr map[string]error, minShare float64, pause time.Duration) []string {
+	unread := scaleUnread(running, last, lastErr)
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(unread)) {
+		out = append(out, unread[name])
+	}
+	if _, ok := unread[loaded]; ok {
+		return out
+	}
+	if shares[loaded].Local <= 0 {
+		return append(out, fmt.Sprintf("scale_backlog: %s reports no backlog of its own after its receiver was paused for %s", loaded, pause))
+	}
+	judged := map[string]scaleShare{}
+	for _, name := range running {
+		if _, ok := unread[name]; !ok {
+			judged[name] = shares[name]
+		}
+	}
+	return append(out, scaleShortfalls(loaded, scaleWant(shares[loaded].Local, minShare), judged)...)
 }
 
 // scaleUnread says, for each of the replicas named that never answered /scale

@@ -3930,6 +3930,19 @@ func waitCountGrows(ctx context.Context, count func() (int64, error), before int
 	}
 }
 
+// countBeforeFailover reads the receiver's count once a stopped owner's last
+// lines have arrived. Delivery must grow past it for the failover to count.
+// When the count can't be read, it returns why the action fails. Before, the
+// run then compared with the baseline count, or with 0, so lines that arrived
+// before the owner stopped could pass for lines that the new owner delivered.
+func countBeforeFailover(count func() (int64, error)) (int64, string) {
+	n, err := count()
+	if err != nil {
+		return 0, fmt.Sprintf("could not read the receiver's count after the owner stopped, so it is not known whether delivery resumed after the failover: %v", err)
+	}
+	return n, ""
+}
+
 const (
 	// agentlessStopQuiet is how long the lines that a stopped owner had handed on take
 	// to arrive.
@@ -4573,9 +4586,17 @@ func (r *Runner) runDirectorClusterCorrectness(tc *config.TestCase, subject conf
 				if err := sleepCtx(r.ctx, agentlessStopQuiet); err != nil {
 					return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 				}
-				preFailover := finalCount
-				if rm, qerr := r.queryReceiverMetrics(metricsPort, 10*time.Second); qerr == nil {
-					preFailover = rm.LinesReceived
+				count := func() (int64, error) {
+					rm, err := r.queryReceiverMetrics(metricsPort, 10*time.Second)
+					if err != nil {
+						return 0, err
+					}
+					return rm.LinesReceived, nil
+				}
+				preFailover, unreadWhy := countBeforeFailover(count)
+				if unreadWhy != "" {
+					actionOK = false
+					errs = append(errs, unreadWhy)
 				}
 				fmt.Printf("  waiting %s for the leader to detect the down node and reassign the device…\n", settle)
 				if err := sleepCtx(r.ctx, settle); err != nil {
@@ -4614,14 +4635,11 @@ func (r *Runner) runDirectorClusterCorrectness(tc *config.TestCase, subject conf
 				if deliveryDeadline.After(runDeadline) {
 					deliveryDeadline = runDeadline
 				}
-				count := func() (int64, error) {
-					rm, err := r.queryReceiverMetrics(metricsPort, 10*time.Second)
-					if err != nil {
-						return 0, err
-					}
-					return rm.LinesReceived, nil
-				}
-				if got, ok := waitCountGrows(r.ctx, count, preFailover+agentlessResumeLines-1, deliveryDeadline, 5*time.Second); ok {
+				// Without a count from when the owner stopped, there is nothing for
+				// delivery to grow past, and the action failed above.
+				if unreadWhy != "" {
+					fmt.Println("  delivery after the failover not judged: the count from when the owner stopped could not be read")
+				} else if got, ok := waitCountGrows(r.ctx, count, preFailover+agentlessResumeLines-1, deliveryDeadline, 5*time.Second); ok {
 					fmt.Printf("  delivery resumed after the failover: %s lines, %s when the owner stopped ✓\n", formatCount(got), formatCount(preFailover))
 				} else {
 					actionOK = false
@@ -6081,7 +6099,14 @@ func (r *Runner) runFleetAutomationCorrectness(tc *config.TestCase, subject conf
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		rmB, _ := r.queryReceiverMetrics(metricsPort, 10*time.Second)
+		// A count that can't be read is not 0: it would pass the check that
+		// delivery was blocked, and become the baseline that delivery must grow
+		// past after the change.
+		rmB, qerr := r.queryReceiverMetrics(metricsPort, 10*time.Second)
+		if qerr != nil {
+			errs = append(errs, fmt.Sprintf("could not read the receiver's count before the config change, so it is not known whether delivery was blocked: %v", qerr))
+			break
+		}
 		fmt.Printf("  before config change: received=%s (expected ~0; target A is a dead endpoint)\n", formatCount(rmB.LinesReceived))
 		if rmB.LinesReceived > leak {
 			errs = append(errs, fmt.Sprintf(
@@ -6364,11 +6389,16 @@ func (r *Runner) runFleetAutomationCorrectness(tc *config.TestCase, subject conf
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		// One final read so the content verdict reflects the settled receiver state.
-		if cur, qe := r.queryReceiverMetrics(metricsPort, 10*time.Second); qe == nil {
-			rm = cur
-			finalCount = cur.LinesReceived
+		// One final read so the content verdict reflects the settled receiver
+		// state. When it fails, the run can't judge an earlier answer instead:
+		// records that arrived after it are not in its count or its content check.
+		cur, qe := r.queryReceiverMetrics(metricsPort, 10*time.Second)
+		if qe != nil {
+			errs = append(errs, fmt.Sprintf("could not read the receiver's final count and content check, so it is not known whether the delivered pipeline applied: %v", qe))
+			break
 		}
+		rm = cur
+		finalCount = cur.LinesReceived
 
 		if finalCount < minRecv {
 			errs = append(errs, fmt.Sprintf(
@@ -6606,16 +6636,23 @@ func (r *Runner) ccfWaitLines(metricsPort int, target int64, deadline time.Time)
 // ccfWaitStable polls the receiver until LinesReceived stops growing for two
 // consecutive reads (or the deadline). Used to let over-delivery surface before
 // asserting an exact count.
-func (r *Runner) ccfWaitStable(metricsPort int, deadline time.Time) int64 {
+//
+// The error is set when the deadline came and the last read had failed, or no
+// read succeeded at all. The count is then out of date, or 0, and the caller
+// must not judge it. Before, it was judged: a receiver that could not be read
+// passed a check that nothing arrived.
+func (r *Runner) ccfWaitStable(metricsPort int, deadline time.Time) (int64, error) {
 	var last int64 = -1
 	stable := 0
+	var lastErr error
 	for time.Now().Before(deadline) {
 		rm, err := r.queryReceiverMetrics(metricsPort, 5*time.Second)
+		lastErr = err
 		if err == nil {
 			if rm.LinesReceived == last {
 				stable++
 				if stable >= 2 && last >= 0 {
-					return last
+					return last, nil
 				}
 			} else {
 				stable = 0
@@ -6626,10 +6663,20 @@ func (r *Runner) ccfWaitStable(metricsPort int, deadline time.Time) int64 {
 			break
 		}
 	}
-	if last < 0 {
-		return 0
+	switch {
+	case lastErr != nil:
+		return max(last, 0), lastErr
+	case last < 0:
+		return 0, errors.New("no read was made before the deadline")
 	}
-	return last
+	return last, nil
+}
+
+// unreadFinalCount is why a check fails when ccfWaitStable could not read the
+// receiver's final count. check says what is then not known, starting with
+// "whether".
+func unreadFinalCount(check string, err error) string {
+	return fmt.Sprintf("could not read the receiver's final count, so it is not known %s: %v", check, err)
 }
 
 // runCCFCorrectness drives the director's `ccf` poller device against the bench
@@ -6816,11 +6863,14 @@ func (r *Runner) runCCFCorrectness(tc *config.TestCase, subject config.Subject) 
 			errs = append(errs, "mock recorded no auth failures within the window — the director never polled")
 		}
 		// Give any (erroneous) delivery a moment to surface, then assert zero.
-		got := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
+		got, serr := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
 		finalCount = got
-		if got > 0 {
+		switch {
+		case serr != nil:
+			errs = append(errs, unreadFinalCount("whether a bad credential delivered nothing", serr))
+		case got > 0:
 			errs = append(errs, fmt.Sprintf("delivered %d records despite a bad credential (auth not enforced)", got))
-		} else {
+		default:
 			fmt.Println("  no events delivered with a bad credential ✓")
 		}
 
@@ -6849,9 +6899,11 @@ func (r *Runner) runCCFCorrectness(tc *config.TestCase, subject config.Subject) 
 		_, ok2 := r.ccfWaitLines(metricsPort, expected, incDeadline)
 		// The waited count is superseded — let any erroneous re-delivery settle and
 		// take the stabilized count as the value to judge.
-		c2 := r.ccfWaitStable(metricsPort, time.Now().Add(15*time.Second))
+		c2, serr := r.ccfWaitStable(metricsPort, time.Now().Add(15*time.Second))
 		finalCount = c2
-		if !ok2 && c2 < expected {
+		if serr != nil {
+			errs = append(errs, unreadFinalCount("whether the incremental batch arrived exactly once", serr))
+		} else if !ok2 && c2 < expected {
 			errs = append(errs, fmt.Sprintf("incremental batch incomplete: got %d of %d (cursor may not advance)", c2, expected))
 		} else if c2 > expected {
 			errs = append(errs, fmt.Sprintf("over-delivery: got %d, expected %d (cursor re-delivered prior events)", c2, expected))
@@ -6864,9 +6916,11 @@ func (r *Runner) runCCFCorrectness(tc *config.TestCase, subject config.Subject) 
 		_, ok := r.ccfWaitLines(metricsPort, expected, deliverDeadline)
 		// The waited count is superseded — allow a couple extra reads so duplicate
 		// pages (over-delivery) surface, and take the stabilized count.
-		got := r.ccfWaitStable(metricsPort, time.Now().Add(15*time.Second))
+		got, serr := r.ccfWaitStable(metricsPort, time.Now().Add(15*time.Second))
 		finalCount = got
-		if !ok && got < expected {
+		if serr != nil {
+			errs = append(errs, unreadFinalCount("whether every page arrived exactly once", serr))
+		} else if !ok && got < expected {
 			errs = append(errs, fmt.Sprintf("under-delivery: got %d of %d (a page may have been dropped)", got, expected))
 		} else if got > expected {
 			errs = append(errs, fmt.Sprintf("over-delivery: got %d, expected %d (a page may have been re-fetched)", got, expected))
@@ -7072,12 +7126,15 @@ func (r *Runner) runHTTPSourceCorrectness(tc *config.TestCase, subject config.Su
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		got := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
+		got, serr := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
 		finalCount = got
 		_, accepted, rejected, e := httpSenderStats(senderContainer, ctrlPort)
-		if got > 0 {
+		switch {
+		case serr != nil:
+			errs = append(errs, unreadFinalCount("whether a bad credential delivered nothing", serr))
+		case got > 0:
 			errs = append(errs, fmt.Sprintf("delivered %d records despite a bad credential (auth not enforced)", got))
-		} else {
+		default:
 			fmt.Println("  no events delivered with a bad credential ✓")
 		}
 		// The reject verdict must rest on positive sender-side evidence: if /stats
@@ -7106,12 +7163,15 @@ func (r *Runner) runHTTPSourceCorrectness(tc *config.TestCase, subject config.Su
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		got := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
+		got, serr := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
 		finalCount = got
 		_, accepted, rejected, e := httpSenderStats(senderContainer, ctrlPort)
-		if got > 0 {
+		switch {
+		case serr != nil:
+			errs = append(errs, unreadFinalCount("whether the pipeline dropped every record", serr))
+		case got > 0:
 			errs = append(errs, fmt.Sprintf("delivered %d records; expected the pipeline to drop all of them", got))
-		} else {
+		default:
 			fmt.Println("  no events delivered (accepted, then dropped by the pipeline) ✓")
 		}
 		// Positive sender-side evidence: the requests must have been ACCEPTED
@@ -7130,12 +7190,15 @@ func (r *Runner) runHTTPSourceCorrectness(tc *config.TestCase, subject config.Su
 		got, ok := r.ccfWaitLines(metricsPort, expected, deadline)
 		// Keep the reached count; only let a higher stabilized read (over-delivery)
 		// replace it, so the exact-count checks below stay meaningful.
-		if stable := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second)); stable > got {
+		stable, serr := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
+		if serr == nil && stable > got {
 			got = stable
 		}
 		finalCount = got
 		_, accepted, rejected, _ := httpSenderStats(senderContainer, ctrlPort)
-		if !ok && got < expected {
+		if serr != nil {
+			errs = append(errs, unreadFinalCount("whether every event arrived exactly once", serr))
+		} else if !ok && got < expected {
 			errs = append(errs, fmt.Sprintf("under-delivery: got %d of %d (sender accepted=%d rejected=%d)", got, expected, accepted, rejected))
 		} else if got > expected {
 			errs = append(errs, fmt.Sprintf("over-delivery: got %d, expected %d", got, expected))
@@ -7616,8 +7679,10 @@ func (r *Runner) runRedisSourceCorrectness(tc *config.TestCase, subject config.S
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		got := r.ccfWaitStable(metricsPort, time.Now().Add(10*time.Second))
-		if got > int64(rc.ExpectMax) {
+		got, serr := r.ccfWaitStable(metricsPort, time.Now().Add(10*time.Second))
+		if serr != nil {
+			errs = append(errs, unreadFinalCount("whether the redis source rejected its input", serr))
+		} else if got > int64(rc.ExpectMax) {
 			errs = append(errs, fmt.Sprintf("reject failed: %d records reached the receiver (expected <= %d) — the redis source accepted input it should have rejected", got, rc.ExpectMax))
 		} else {
 			fmt.Printf("  redis source correctly rejected (no subscribe): %d <= %d ✓\n", got, rc.ExpectMax)
@@ -7633,11 +7698,14 @@ func (r *Runner) runRedisSourceCorrectness(tc *config.TestCase, subject config.S
 	fmt.Printf("  waiting for %d records delivered from the redis source (up to %s)…\n", expected, time.Until(deadline).Round(time.Second))
 	got, _ := r.ccfWaitLines(metricsPort, expected, deadline)
 	// Keep the reached count; only a higher stabilized read (over-delivery) replaces it.
-	if stable := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second)); stable > got {
+	stable, serr := r.ccfWaitStable(metricsPort, time.Now().Add(12*time.Second))
+	if serr == nil && stable > got {
 		got = stable
 	}
 	finalCount := got
-	if got < expected {
+	if serr != nil {
+		errs = append(errs, unreadFinalCount("whether every record from the redis source arrived exactly once", serr))
+	} else if got < expected {
 		errs = append(errs, fmt.Sprintf("under-delivery: %d of %d records from the redis source", got, expected))
 	} else if got > expected {
 		errs = append(errs, fmt.Sprintf("over-delivery: %d records, expected %d", got, expected))
@@ -7754,8 +7822,10 @@ func (r *Runner) runEndpointSourceCorrectness(tc *config.TestCase, subject confi
 				return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
 			}
 		}
-		got := r.ccfWaitStable(metricsPort, time.Now().Add(10*time.Second))
-		if got > int64(es.ExpectMax) {
+		got, serr := r.ccfWaitStable(metricsPort, time.Now().Add(10*time.Second))
+		if serr != nil {
+			errs = append(errs, unreadFinalCount("whether the source rejected its input", serr))
+		} else if got > int64(es.ExpectMax) {
 			errs = append(errs, fmt.Sprintf("reject failed: %d records reached the receiver (expected ≤ %d) — the source accepted input it should have rejected", got, es.ExpectMax))
 		} else {
 			fmt.Printf("  source correctly rejected input: %d ≤ %d ✓\n", got, es.ExpectMax)
@@ -7770,8 +7840,12 @@ func (r *Runner) runEndpointSourceCorrectness(tc *config.TestCase, subject confi
 	}
 	fmt.Printf("  waiting for ≥ %d records delivered from the source (up to %s)…\n", expectMin, time.Until(deadline).Round(time.Second))
 	got, reached := r.ccfWaitLines(metricsPort, expectMin, deadline)
-	// Let it settle a little past the threshold to surface the final count.
-	if stable := r.ccfWaitStable(metricsPort, time.Now().Add(10*time.Second)); stable > got {
+	// Let it settle a little past the threshold to surface the final count. The
+	// floor was judged on a count that was read, so a settle that ends on a
+	// failed read keeps that count, and the ceiling below reads a fresh one.
+	if stable, serr := r.ccfWaitStable(metricsPort, time.Now().Add(10*time.Second)); serr != nil {
+		fmt.Printf("  (could not read the receiver's count after it settled: %v)\n", serr)
+	} else if stable > got {
 		got = stable
 	}
 	finalCount := got
@@ -7816,14 +7890,14 @@ func (r *Runner) runEndpointSourceCorrectness(tc *config.TestCase, subject confi
 		}
 
 		// The ceiling needs a FRESH count, and it must fail when it cannot get one:
-		// ccfWaitStable reports 0 or the last value it saw when the metrics endpoint
-		// stops answering, and treating that as "within the ceiling" would pass a case
-		// whose delivery nobody measured.
+		// ccfWaitStable can end on a read that failed, with the last value it saw or
+		// 0, and treating that as "within the ceiling" would pass a case whose
+		// delivery nobody measured.
 		//
 		// Both this settle and the authoritative sample below stay inside runDeadline:
 		// the whole point of capping the quiet period is lost if the two steps after it
 		// can push the run past --timeout on their own.
-		if stable := r.ccfWaitStable(metricsPort, earliest(time.Now().Add(10*time.Second), runDeadline)); stable > finalCount {
+		if stable, serr := r.ccfWaitStable(metricsPort, earliest(time.Now().Add(10*time.Second), runDeadline)); serr == nil && stable > finalCount {
 			finalCount = stable
 		}
 
@@ -8752,35 +8826,59 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// queryReceiverMetrics reads the receiver's /metrics on port, and tries again
+// once a second until timeout has passed. The timeout also bounds a read that
+// hangs: a receiver that takes the connection and never answers fails the
+// read when the time is up. An answer other than 200 OK is a failed read, even
+// with a JSON body, because its counts would read as 0. The error names the
+// last failed read.
 func (r *Runner) queryReceiverMetrics(port int, timeout time.Duration) (ReceiverMetrics, error) {
 	url := fmt.Sprintf("http://localhost:%d/metrics", port)
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(url) //nolint:noctx
-		if err != nil {
-			if err := sleepCtx(r.ctx, time.Second); err != nil {
-				return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", err)
-			}
-			continue
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			if err := sleepCtx(r.ctx, time.Second); err != nil {
-				return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", err)
-			}
-			continue
-		}
-		var m ReceiverMetrics
-		if err := json.Unmarshal(body, &m); err != nil {
-			if err := sleepCtx(r.ctx, time.Second); err != nil {
-				return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", err)
-			}
-			continue
-		}
-		return m, nil
+	parent := r.ctx
+	if parent == nil {
+		parent = context.Background()
 	}
-	return ReceiverMetrics{}, fmt.Errorf("receiver metrics not available after %s", timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	var lastErr error
+	for {
+		m, err := getReceiverMetrics(ctx, url)
+		if err == nil {
+			return m, nil
+		}
+		lastErr = err
+		if sleepCtx(ctx, time.Second) != nil {
+			if parent.Err() != nil {
+				return ReceiverMetrics{}, fmt.Errorf("interrupted: %w", parent.Err())
+			}
+			return ReceiverMetrics{}, fmt.Errorf("receiver metrics not available after %s: %w", timeout, lastErr)
+		}
+	}
+}
+
+// getReceiverMetrics makes one read of the receiver's /metrics at url.
+func getReceiverMetrics(ctx context.Context, url string) (ReceiverMetrics, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ReceiverMetrics{}, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ReceiverMetrics{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return ReceiverMetrics{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ReceiverMetrics{}, fmt.Errorf("/metrics: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	var m ReceiverMetrics
+	if err := json.Unmarshal(body, &m); err != nil {
+		return ReceiverMetrics{}, fmt.Errorf("/metrics: %w", err)
+	}
+	return m, nil
 }
 
 // runVerifier starts the one-shot DuckDB verifier (a profiled compose service,

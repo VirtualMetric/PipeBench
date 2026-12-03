@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -987,23 +988,43 @@ func (run *ssRun) waitBaseline() bool {
 			continue
 		}
 		want := max(st.MinBaseline, 1)
-		var have int64
-		for {
-			if m, err := run.r.queryReceiverMetrics(ports[st.Receiver], 5*time.Second); err == nil {
-				have = m.LinesReceived
-				if have >= want {
-					break
-				}
-			}
-			if time.Now().After(deadline) || sleepCtx(run.r.ctx, 2*time.Second) != nil {
-				run.fail("stream %s: the receiver holds %d records, below its baseline of %d", st.StreamName(), have, want)
-				return false
-			}
+		port := ports[st.Receiver]
+		have, why := waitStreamBaseline(run.r.ctx, st, func() (int64, error) {
+			m, err := run.r.queryReceiverMetrics(port, 5*time.Second)
+			return m.LinesReceived, err
+		}, want, deadline, 2*time.Second)
+		if why != "" {
+			run.fail("%s", why)
+			return false
 		}
 		fmt.Printf("  stream %s: baseline reached (%d records)\n", st.StreamName(), have)
 	}
 	run.measures["baseline_at"] = time.Now().UTC()
 	return true
+}
+
+// waitStreamBaseline reads the count of a stream's receiver every poll until
+// it holds want records, or until deadline. It returns the last count it read,
+// and why the stream fails, or "". When the last read failed, the reason says
+// that the count could not be read. Before, it said that the receiver held 0
+// records, or the count of an earlier read.
+func waitStreamBaseline(ctx context.Context, st config.SharedStateStream, read func() (int64, error), want int64, deadline time.Time, poll time.Duration) (int64, string) {
+	var have int64
+	for {
+		n, err := read()
+		if err == nil {
+			have = n
+			if have >= want {
+				return have, ""
+			}
+		}
+		if time.Now().After(deadline) || sleepCtx(ctx, poll) != nil {
+			if err != nil {
+				return have, fmt.Sprintf("stream %s: could not read the count of receiver %s, so it is not known whether it reached its baseline of %d: %v", st.StreamName(), st.Receiver, want, err)
+			}
+			return have, fmt.Sprintf("stream %s: the receiver holds %d records, below its baseline of %d", st.StreamName(), have, want)
+		}
+	}
 }
 
 // act runs the case's action.
@@ -1442,14 +1463,41 @@ func (run *ssRun) drain() {
 	}
 	deadline := earliest(time.Now().Add(limit), run.deadline)
 	ports := run.orch.ReceiverMetricsPorts()
-	last := map[string]int64{}
-	stableSince := time.Now()
 	fmt.Println("  draining…")
+	unread := settleReceivers(run.r.ctx, slices.Sorted(maps.Keys(ports)), func(id string) (int64, error) {
+		m, err := run.r.queryReceiverMetrics(ports[id], 5*time.Second)
+		return m.LinesReceived, err
+	}, quiet, 2*time.Second, deadline)
+	// checkStreams reads these receivers again, and fails a stream whose
+	// receiver still does not answer.
+	for _, id := range slices.Sorted(maps.Keys(unread)) {
+		fmt.Printf("  receiver %s did not answer at the end of the drain: %v\n", id, unread[id])
+	}
+}
+
+// settleReceivers reads each receiver's line count every poll, until no count
+// has changed for quiet or until deadline. A read that fails counts as a
+// change, because a receiver that can't be read is not known to be quiet.
+// Before, it counted as quiet, so a receiver that did not answer for the quiet
+// time ended the drain early, and repeats that arrived after it answered again
+// were not counted. It returns the error of each receiver whose last read
+// failed, by id.
+func settleReceivers(ctx context.Context, ids []string, read func(id string) (int64, error), quiet, poll time.Duration, deadline time.Time) map[string]error {
+	last := map[string]int64{}
+	unread := map[string]error{}
+	stableSince := time.Now()
 	for time.Now().Before(deadline) {
 		changed := false
-		for id, port := range ports {
-			if m, err := run.r.queryReceiverMetrics(port, 5*time.Second); err == nil && m.LinesReceived != last[id] {
-				last[id] = m.LinesReceived
+		for _, id := range ids {
+			n, err := read(id)
+			if err != nil {
+				unread[id] = err
+				changed = true
+				continue
+			}
+			delete(unread, id)
+			if n != last[id] {
+				last[id] = n
 				changed = true
 			}
 		}
@@ -1458,10 +1506,11 @@ func (run *ssRun) drain() {
 		} else if time.Since(stableSince) >= quiet {
 			break
 		}
-		if sleepCtx(run.r.ctx, 2*time.Second) != nil {
-			return
+		if sleepCtx(ctx, poll) != nil {
+			break
 		}
 	}
+	return unread
 }
 
 // analyse checks the streams, the ownership over the whole run, the secrets,
@@ -1640,13 +1689,24 @@ func (run *ssRun) checkAckedStream(st config.SharedStateStream, genOut string, p
 	check, checked, err := drainSeqCheck(run.r.ctx, func() (seqCheckResult, error) {
 		return receiverSeqCheckAt(port, gen.Ack.AckedPerConn)
 	}, deadline, 30*time.Second, 2*time.Second)
+	// When the drain ends on a failed read, the receiver gets a few more tries
+	// before the stream fails, as in a cluster scenario. An interrupted run
+	// ends the drain with the interrupt's error instead, and is not tried.
+	if err != nil && run.r.ctx.Err() == nil {
+		err = retryRead(run.r.ctx, afterDrainRetry, func(ctx context.Context) error {
+			c, readErr := receiverSeqCheckCtx(ctx, port, gen.Ack.AckedPerConn)
+			if readErr == nil {
+				check, checked = c, true
+			}
+			return readErr
+		})
+	}
 	if !checked {
 		run.fail("stream %s: the receiver did not answer the sequence check, so the loss is unknown: %v", st.StreamName(), err)
 		return nil
 	}
 	// A receiver that answered once and then stopped before the drain ended
-	// gave counts that leave out whatever arrived after its last answer. An
-	// interrupted run ends the drain with the interrupt's error instead.
+	// gave counts that leave out whatever arrived after its last answer.
 	if err != nil && run.r.ctx.Err() == nil {
 		run.fail("stream %s: receiver %s stopped answering the sequence check before the drain ended, so the loss is unknown: %v", st.StreamName(), st.Receiver, err)
 		return nil

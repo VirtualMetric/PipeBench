@@ -1,8 +1,13 @@
 package runner
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,5 +97,104 @@ func TestScaleBacklogNamesAReplicaThatNeverAnswered(t *testing.T) {
 	got := scaleUnread([]string{"subject-1", "subject-2", "subject-3"}, answered, lastErr)
 	if len(got) != 1 || !strings.Contains(got["subject-2"], "/scale on subject-2 never answered, so its backlog count is not known: exit status 1") {
 		t.Fatalf("unread %q, want subject-2 alone, which never answered", got)
+	}
+}
+
+// A shared-state stream whose receiver answers the sequence check during the
+// drain, and then stops answering before the drain ends, fails the case and
+// names the receiver. Before, its last answer was judged as its final count,
+// and here the stream passed.
+func TestASharedStateReceiverThatStopsAnsweringFailsItsStream(t *testing.T) {
+	shortenAfterDrainRetry(t, 300*time.Millisecond)
+	var reads atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reads.Add(1) > 1 {
+			http.Error(w, "the receiver is gone", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(seqCheckResult{Acked: 10, ReceivedAcked: 10, Unique: 10, TriesMarked: true})
+	}))
+	t.Cleanup(srv.Close)
+	run := &ssRun{r: &Runner{ctx: context.Background()}, deadline: time.Now().Add(time.Second),
+		ss: &config.SharedStateConfig{}, measures: map[string]any{}, perReceiver: map[string]int64{}}
+	genOut := `{"lines_sent": 10, "ack": {"lines_acked": 10, "lines_unacked": 0, "acked_per_conn": {"0": 10}}}`
+	counts := run.checkAckedStream(config.SharedStateStream{Name: "syslog", Receiver: "a"}, genOut, portOf(srv), 10)
+	want := "stream syslog: receiver a stopped answering the sequence check before the drain ended, so the loss is unknown"
+	if counts != nil || len(run.errs) != 1 || !strings.Contains(run.errs[0], want) {
+		t.Fatalf("counts %v and errs %q, want no counts and one failure that says %q", counts, run.errs, want)
+	}
+}
+
+// The shared-state drain does not take a receiver that it can't read for a
+// quiet one. Before, a failed read counted as no change, so a receiver that did
+// not answer for the quiet time ended the drain early.
+func TestTheSharedStateDrainDoesNotTakeAnUnreadableReceiverForAQuietOne(t *testing.T) {
+	gone := errors.New("receiver metrics not available after 5s")
+	read := func(id string) (int64, error) {
+		if id == "b" {
+			return 0, gone
+		}
+		return 100, nil
+	}
+	start := time.Now()
+	unread := settleReceivers(context.Background(), []string{"a", "b"}, read, 50*time.Millisecond, 10*time.Millisecond, start.Add(400*time.Millisecond))
+	if took := time.Since(start); took < 350*time.Millisecond {
+		t.Fatalf("the drain ended after %s, before its deadline, on a receiver it could not read", took)
+	}
+	if len(unread) != 1 || unread["b"] != gone {
+		t.Fatalf("unread %v, want receiver b", unread)
+	}
+
+	// Once every receiver answers and nothing changes, the drain ends after the
+	// quiet time, as before.
+	var calls atomic.Int64
+	read = func(id string) (int64, error) {
+		if id == "b" && calls.Add(1) <= 3 {
+			return 0, gone
+		}
+		return 100, nil
+	}
+	start = time.Now()
+	unread = settleReceivers(context.Background(), []string{"a", "b"}, read, 50*time.Millisecond, 10*time.Millisecond, start.Add(5*time.Second))
+	if took := time.Since(start); took > 2*time.Second || len(unread) != 0 {
+		t.Fatalf("the drain took %s and left %v unread, want it to end after the quiet time with every receiver read", took, unread)
+	}
+}
+
+// scale_backlog leaves a replica that never answered /scale out of the
+// shortfalls, and fails it by name instead. When the loaded replica never
+// answered, nothing else is judged.
+func TestScaleBacklogLeavesAReplicaThatNeverAnsweredOutOfItsShortfalls(t *testing.T) {
+	gone := errors.New("exit status 1: wget: can't connect to remote host")
+	last := map[string]ssScale{"subject-2": scaleAnswer(20, 20), "subject-3": scaleAnswer(45, 15)}
+	shares := map[string]scaleShare{"subject-2": scaleShare{}.with(scaleAnswer(20, 20)), "subject-3": scaleShare{}.with(scaleAnswer(45, 15))}
+	got := scaleVerdict("subject-2", []string{"subject-1", "subject-2", "subject-3"}, last, shares, map[string]error{"subject-1": gone}, 0.5, 30*time.Second)
+	if len(got) != 1 || !strings.Contains(got[0], "/scale on subject-1 never answered, so its backlog count is not known") {
+		t.Fatalf("reasons %q, want only subject-1, which never answered", got)
+	}
+
+	got = scaleVerdict("subject-2", []string{"subject-2", "subject-3"}, map[string]ssScale{"subject-3": scaleAnswer(45, 15)},
+		map[string]scaleShare{"subject-3": scaleShare{}.with(scaleAnswer(45, 15))}, map[string]error{"subject-2": gone}, 0.5, 30*time.Second)
+	if len(got) != 1 || !strings.Contains(got[0], "/scale on subject-2 never answered") {
+		t.Fatalf("reasons %q, want only the loaded replica, which never answered", got)
+	}
+}
+
+// A stream whose receiver can't be read while the case waits for its baseline
+// fails with a reason that says so. Before, it said that the receiver held 0
+// records.
+func TestABaselineThatCantBeReadSaysSo(t *testing.T) {
+	st := config.SharedStateStream{Name: "syslog", Receiver: "a"}
+	gone := errors.New("receiver metrics not available after 5s")
+	_, why := waitStreamBaseline(context.Background(), st, func() (int64, error) { return 0, gone }, 100, time.Now().Add(50*time.Millisecond), 10*time.Millisecond)
+	if !strings.Contains(why, "stream syslog: could not read the count of receiver a, so it is not known whether it reached its baseline of 100") || strings.Contains(why, "holds") {
+		t.Fatalf("reason %q, want one that says the count could not be read", why)
+	}
+	_, why = waitStreamBaseline(context.Background(), st, func() (int64, error) { return 40, nil }, 100, time.Now().Add(50*time.Millisecond), 10*time.Millisecond)
+	if !strings.Contains(why, "stream syslog: the receiver holds 40 records, below its baseline of 100") {
+		t.Fatalf("reason %q, want the count below the baseline", why)
+	}
+	if have, why := waitStreamBaseline(context.Background(), st, func() (int64, error) { return 120, nil }, 100, time.Now().Add(50*time.Millisecond), 10*time.Millisecond); why != "" || have != 120 {
+		t.Fatalf("have %d and reason %q, want the baseline reached", have, why)
 	}
 }
