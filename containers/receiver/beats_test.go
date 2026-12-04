@@ -1,0 +1,85 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"compress/zlib"
+	"encoding/binary"
+	"strings"
+	"testing"
+)
+
+func beatsJSON(seq uint32, payload string) []byte {
+	b := []byte{'2', 'J'}
+	b = binary.BigEndian.AppendUint32(b, seq)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(payload)))
+	return append(b, payload...)
+}
+
+func beatsWindow(n uint32) []byte {
+	return binary.BigEndian.AppendUint32([]byte{'2', 'W'}, n)
+}
+
+func beatsCompressed(t *testing.T, frames ...[]byte) []byte {
+	t.Helper()
+	var z bytes.Buffer
+	zw := zlib.NewWriter(&z)
+	for _, f := range frames {
+		if _, err := zw.Write(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b := []byte{'2', 'C'}
+	b = binary.BigEndian.AppendUint32(b, uint32(z.Len()))
+	return append(b, z.Bytes()...)
+}
+
+// A batch the way Filebeat sends it: a window, then the events compressed.
+// Every event is read, and the batch is acknowledged with its last sequence.
+func TestReadBeatsReadsACompressedBatchAndAcknowledgesIt(t *testing.T) {
+	var in bytes.Buffer
+	in.Write(beatsWindow(3))
+	in.Write(beatsCompressed(t,
+		beatsJSON(1, `{"message":"EVT-1"}`),
+		beatsJSON(2, `{"message":"EVT-2"}`),
+		beatsJSON(3, `{"message":"EVT-3"}`),
+	))
+	in.Write(beatsWindow(1))
+	in.Write(beatsJSON(1, `{"message":"EVT-4"}`))
+
+	var events []string
+	var acks bytes.Buffer
+	if err := readBeats(bufio.NewReader(&in), &acks, func(e []byte) { events = append(events, string(e)) }); err != nil {
+		t.Fatalf("readBeats: %v", err)
+	}
+	if got := strings.Join(events, ","); got != `{"message":"EVT-1"},{"message":"EVT-2"},{"message":"EVT-3"},{"message":"EVT-4"}` {
+		t.Fatalf("events = %s", got)
+	}
+	want := append([]byte{'2', 'A', 0, 0, 0, 3}, '2', 'A', 0, 0, 0, 1)
+	if !bytes.Equal(acks.Bytes(), want) {
+		t.Fatalf("acknowledgements = %v, want %v", acks.Bytes(), want)
+	}
+}
+
+func TestIsBeatsTellsFramesFromLines(t *testing.T) {
+	for head, want := range map[string]bool{
+		"2W": true, "2J": true, "2C": true,
+		`{"`: false, "<1": false, "20": false, "ab": false, "2": false,
+	} {
+		if got := isBeats([]byte(head)); got != want {
+			t.Errorf("isBeats(%q) = %v, want %v", head, got, want)
+		}
+	}
+}
+
+func TestReadBeatsRefusesAnOversizedFrame(t *testing.T) {
+	in := []byte{'2', 'J', 0, 0, 0, 1}
+	in = binary.BigEndian.AppendUint32(in, maxBeatsFrame+1)
+	err := readBeats(bufio.NewReader(bytes.NewReader(in)), &bytes.Buffer{}, func([]byte) {})
+	if err == nil || !strings.Contains(err.Error(), "over the limit") {
+		t.Fatalf("readBeats = %v, want an error about the limit", err)
+	}
+}
