@@ -38,9 +38,11 @@ const maxBeatsFrame = 64 << 20
 // events.
 func readBeats(r *bufio.Reader, w io.Writer, onEvent func([]byte)) error {
 	for {
-		last, events, err := readBeatsFrame(r, onEvent)
+		last, events, err := readBeatsFrame(r, onEvent, false)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			// io.EOF means the connection ended between frames. A connection
+			// that ends inside a frame returns io.ErrUnexpectedEOF instead.
+			if err == io.EOF {
 				return nil
 			}
 			return err
@@ -56,8 +58,12 @@ func readBeats(r *bufio.Reader, w io.Writer, onEvent func([]byte)) error {
 }
 
 // readBeatsFrame reads one frame. It returns the sequence number of the last
-// event the frame held and how many events it held.
-func readBeatsFrame(r *bufio.Reader, onEvent func([]byte)) (uint32, int, error) {
+// event the frame held and how many events it held. It returns io.EOF only
+// when r ends before the frame starts; r ending inside the frame is
+// io.ErrUnexpectedEOF. compressed says that the frame comes from inside a
+// compressed frame, which may not hold another: Beats never sends one, and
+// each level would decompress the next without limit.
+func readBeatsFrame(r *bufio.Reader, onEvent func([]byte), compressed bool) (uint32, int, error) {
 	var head [2]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return 0, 0, err
@@ -68,34 +74,38 @@ func readBeatsFrame(r *bufio.Reader, onEvent func([]byte)) (uint32, int, error) 
 	switch head[1] {
 	case 'W':
 		_, err := readUint32(r)
-		return 0, 0, err
+		return 0, 0, insideFrame(err)
 	case 'J':
 		seq, err := readUint32(r)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, insideFrame(err)
 		}
 		payload, err := readBeatsPayload(r)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, insideFrame(err)
 		}
 		onEvent(payload)
 		return seq, 1, nil
 	case 'C':
+		if compressed {
+			return 0, 0, errors.New("beats: a compressed frame inside a compressed frame")
+		}
 		data, err := readBeatsPayload(r)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, insideFrame(err)
 		}
 		zr, err := zlib.NewReader(bytes.NewReader(data))
 		if err != nil {
-			return 0, 0, fmt.Errorf("beats: compressed frame: %w", err)
+			return 0, 0, fmt.Errorf("beats: compressed frame: %w", insideFrame(err))
 		}
 		defer zr.Close()
 		inner := bufio.NewReader(zr)
 		var last uint32
 		total := 0
 		for {
-			seq, n, err := readBeatsFrame(inner, onEvent)
-			if errors.Is(err, io.EOF) {
+			seq, n, err := readBeatsFrame(inner, onEvent, true)
+			// The compressed data may end between frames, and only there.
+			if err == io.EOF {
 				return last, total, nil
 			}
 			if err != nil {
@@ -109,6 +119,15 @@ func readBeatsFrame(r *bufio.Reader, onEvent func([]byte)) (uint32, int, error) 
 	default:
 		return 0, 0, fmt.Errorf("beats: unknown frame type %q", head[1])
 	}
+}
+
+// insideFrame turns io.EOF into io.ErrUnexpectedEOF, for a read that began
+// after a frame's first bytes, so that a frame cut short is reported.
+func insideFrame(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func readUint32(r io.Reader) (uint32, error) {

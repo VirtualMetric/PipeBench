@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -72,6 +74,35 @@ func TestIsBeatsTellsFramesFromLines(t *testing.T) {
 		if got := isBeats([]byte(head)); got != want {
 			t.Errorf("isBeats(%q) = %v, want %v", head, got, want)
 		}
+	}
+}
+
+// A connection that ends inside a frame reports it, while one that ends
+// between frames does not. The same holds inside a compressed frame.
+func TestReadBeatsReportsAFrameCutShort(t *testing.T) {
+	event := beatsJSON(1, `{"message":"EVT-1"}`)
+	for name, in := range map[string][]byte{
+		"after the frame type":             {'2', 'J'},
+		"inside the payload":               event[:len(event)-3],
+		"inside a window frame":            beatsWindow(1)[:4],
+		"inside a compressed frame":        beatsCompressed(t, event)[:9],
+		"inside a frame it compresses":     beatsCompressed(t, event[:len(event)-3]),
+		"inside a frame after a whole one": append(beatsCompressed(t, event), '2', 'J', 0),
+	} {
+		err := readBeats(bufio.NewReader(bytes.NewReader(in)), &bytes.Buffer{}, func([]byte) {})
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s: readBeats = %v, want io.ErrUnexpectedEOF", name, err)
+		}
+	}
+}
+
+// Beats never puts a compressed frame inside another, and allowing it would let
+// one connection decompress without limit.
+func TestReadBeatsRefusesACompressedFrameInsideAnother(t *testing.T) {
+	in := beatsCompressed(t, beatsCompressed(t, beatsJSON(1, `{"message":"EVT-1"}`)))
+	err := readBeats(bufio.NewReader(bytes.NewReader(in)), &bytes.Buffer{}, func([]byte) {})
+	if err == nil || !strings.Contains(err.Error(), "inside a compressed frame") {
+		t.Fatalf("readBeats = %v, want an error about a compressed frame inside another", err)
 	}
 }
 
