@@ -42,6 +42,21 @@ func isBeats(head []byte) bool {
 		binary.BigEndian.Uint32(head[2:6]) <= maxBeatsWindow
 }
 
+// startsBeats reports whether the connection behind r opens a Beats stream,
+// without consuming anything. It waits for all beatsHeadLen bytes only when
+// the connection starts with "2W": any other start is read as lines at once,
+// so a short line on a connection that stays open is not held back.
+func startsBeats(r *bufio.Reader) bool {
+	if b, err := r.Peek(1); err != nil || b[0] != '2' {
+		return false
+	}
+	if b, err := r.Peek(2); err != nil || b[1] != 'W' {
+		return false
+	}
+	head, err := r.Peek(beatsHeadLen)
+	return err == nil && isBeats(head)
+}
+
 // maxBeatsFrame bounds one frame's length, so a broken connection cannot make
 // the receiver allocate without limit.
 const maxBeatsFrame = 64 << 20

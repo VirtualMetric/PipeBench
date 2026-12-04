@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func beatsJSON(seq uint32, payload string) []byte {
@@ -84,6 +85,30 @@ func TestIsBeatsTellsFramesFromLines(t *testing.T) {
 		if got := isBeats([]byte(head)); got != want {
 			t.Errorf("isBeats(%q) = %v, want %v", head, got, want)
 		}
+	}
+}
+
+// A short line on a connection that stays open is read as a line at once: the
+// check waits for a whole window frame only when the connection starts "2W".
+func TestStartsBeatsDoesNotWaitOnAShortLine(t *testing.T) {
+	for _, line := range []string{"a\n", "2\n", "2J\n"} {
+		pr, pw := io.Pipe()
+		go func() { _, _ = pw.Write([]byte(line)) }()
+		got := make(chan bool, 1)
+		go func() { got <- startsBeats(bufio.NewReader(pr)) }()
+		select {
+		case beats := <-got:
+			if beats {
+				t.Errorf("startsBeats(%q) = true, want false", line)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("startsBeats(%q) waited for more bytes on an open connection", line)
+		}
+		_ = pw.Close()
+	}
+
+	if !startsBeats(bufio.NewReader(bytes.NewReader(beatsWindow(3)))) {
+		t.Error("startsBeats(a window frame) = false, want true")
 	}
 }
 
