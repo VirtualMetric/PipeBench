@@ -753,11 +753,29 @@ func handleConn(conn net.Conn, shard *connStats, val *validator, cfg config) {
 	// No shard.finish() here: the stampingReader already recorded the exact
 	// time of the last data read. finish() would overwrite it with the close
 	// time, inflating the receive window when the sender idles before closing.
-	scanner := bufio.NewScanner(&stampingReader{r: conn, shard: shard})
+	br := bufio.NewReaderSize(&stampingReader{r: conn, shard: shard}, 64*1024)
+	needsValidation := cfg.ValidateDedup || cfg.ValidateContent || cfg.ValidateJSON || cfg.RequiredSubstring != "" || cfg.ForbiddenSubstring != ""
+
+	// An Elastic Beat sends its events in frames, not lines (beats.go). Each
+	// event counts as one line.
+	if startsBeats(br) {
+		err := readBeats(br, conn, func(event []byte) {
+			shard.recordLine(int64(len(event)) + 1)
+			if needsValidation {
+				val.recordLine(event, cfg)
+			}
+			trackSeq(event)
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "receiver: conn %s: %v\n", conn.RemoteAddr(), err)
+		}
+		return
+	}
+
+	scanner := bufio.NewScanner(br)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 	cut := false
 	scanner.Split(scanWholeLines(&cut))
-	needsValidation := cfg.ValidateDedup || cfg.ValidateContent || cfg.ValidateJSON || cfg.RequiredSubstring != "" || cfg.ForbiddenSubstring != ""
 	// Pass the scanner's internal slice directly. shard.recordLine + validator
 	// only read len() and copy via `string(line)` / hash when they need to
 	// keep bytes — they never retain the slice past return. Skipping the
