@@ -758,7 +758,7 @@ func handleConn(conn net.Conn, shard *connStats, val *validator, cfg config) {
 
 	// An Elastic Beat sends its events in frames, not lines (beats.go). Each
 	// event counts as one line.
-	if head, err := br.Peek(2); err == nil && isBeats(head) {
+	if head, err := br.Peek(beatsHeadLen); err == nil && isBeats(head) {
 		err := readBeats(br, conn, func(event []byte) {
 			shard.recordLine(int64(len(event)) + 1)
 			if needsValidation {

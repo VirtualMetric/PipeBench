@@ -12,7 +12,7 @@ import (
 
 // The Elastic Beats send events with the Beats protocol (lumberjack version 2)
 // when their output is output.logstash. In tcp mode the receiver recognises it
-// by the first two bytes of a connection, reads each event as one line, and
+// by the first bytes of a connection, reads each event as one line, and
 // acknowledges every batch. Without the acknowledgements a Beat stops sending
 // after its first batch.
 //
@@ -24,9 +24,22 @@ import (
 //
 // and the receiver answers '2' 'A' seq for the last event it has read.
 
-// isBeats reports whether a connection's first two bytes open a Beats frame.
+// beatsHeadLen is how many bytes of a connection isBeats needs.
+const beatsHeadLen = 6
+
+// maxBeatsWindow is the largest batch a Beats window frame may announce for the
+// connection to count as Beats. Beats send batches of a few thousand events.
+// A text line that starts with "2W" has a printable byte, at least 0x20, where
+// the count's highest byte is, so its "count" is far above this.
+const maxBeatsWindow = 1 << 24
+
+// isBeats reports whether a connection's first beatsHeadLen bytes open a Beats
+// stream: a Beat starts every batch, the first one included, with a window
+// frame. Any other start, a text line that begins with "2J" or "2C" among them,
+// is read as lines.
 func isBeats(head []byte) bool {
-	return len(head) == 2 && head[0] == '2' && (head[1] == 'W' || head[1] == 'J' || head[1] == 'C')
+	return len(head) >= beatsHeadLen && head[0] == '2' && head[1] == 'W' &&
+		binary.BigEndian.Uint32(head[2:6]) <= maxBeatsWindow
 }
 
 // maxBeatsFrame bounds one frame's length, so a broken connection cannot make

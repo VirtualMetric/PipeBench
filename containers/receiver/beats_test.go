@@ -66,10 +66,20 @@ func TestReadBeatsReadsACompressedBatchAndAcknowledgesIt(t *testing.T) {
 	}
 }
 
+// A Beats stream starts with a window frame. Text lines that start with the
+// same two bytes, or with those of another frame type, are lines.
 func TestIsBeatsTellsFramesFromLines(t *testing.T) {
 	for head, want := range map[string]bool{
-		"2W": true, "2J": true, "2C": true,
-		`{"`: false, "<1": false, "20": false, "ab": false, "2": false,
+		string(beatsWindow(3)):    true,
+		string(beatsWindow(2048)): true,
+		"2Wait for it\n":          false,
+		"2W\n2W\n":                false,
+		"2Cpu load=1\n":           false,
+		"2J" + "\x00\x00\x00\x01": false,
+		`{"message":"a"}`:         false,
+		"<13>Dec  4":              false,
+		"2026-12-04":              false,
+		"2W\x00\x00":              false,
 	} {
 		if got := isBeats([]byte(head)); got != want {
 			t.Errorf("isBeats(%q) = %v, want %v", head, got, want)
