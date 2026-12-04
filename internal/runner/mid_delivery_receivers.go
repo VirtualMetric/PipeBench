@@ -160,8 +160,8 @@ func heldLines(tc *config.TestCase, m ReceiverMetrics) int64 {
 	return m.LinesReceived
 }
 
-// receiverVerdict is how one receiver of a mid-delivery case did.
-type receiverVerdict struct {
+// receiverOutcome is how one receiver of a mid-delivery case did.
+type receiverOutcome struct {
 	ID         string
 	Received   int64
 	Held       int64
@@ -175,11 +175,11 @@ type receiverVerdict struct {
 // allows loss or limits duplicates. A refusal that refused nothing fails the
 // run: nothing was sent to the receiver while it refused, so the case did not
 // test what it says. It returns each receiver's numbers, and why the run fails.
-func judgeReceivers(tc *config.TestCase, expected int64, per []PerReceiverMetrics, watch *refusalWatch) ([]receiverVerdict, []string) {
-	var verdicts []receiverVerdict
+func judgeReceivers(tc *config.TestCase, expected int64, per []PerReceiverMetrics, watch *refusalWatch) ([]receiverOutcome, []string) {
+	var verdicts []receiverOutcome
 	var errs []string
 	for _, m := range per {
-		v := receiverVerdict{ID: m.ID, Received: m.LinesReceived, Held: m.LinesReceived, Duplicates: m.Duplicates}
+		v := receiverOutcome{ID: m.ID, Received: m.LinesReceived, Held: m.LinesReceived, Duplicates: m.Duplicates}
 		if tc.TracksUniqueLines() {
 			v.Held = m.UniqueLines
 		}
