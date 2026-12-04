@@ -2278,6 +2278,11 @@ type midDeliveryFlow struct {
 	// before that much time has passed since the action. Zero for a flow whose
 	// subject delivers again as soon as it runs.
 	quietAfter time.Duration
+	// expected, when set, receives the expected count before the action runs,
+	// and refused is what a refuse action saw. Both nil for a flow that needs
+	// neither.
+	expected *int64
+	refused  *refusalWatch
 }
 
 // kafkaSessionTimeout is the session timeout of a Kafka consumer group's
@@ -2478,15 +2483,23 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 	// from database.seed_sql or a writer sidecar), so fall back to the case's
 	// own row count. Without this a database case cannot use any mid-delivery
 	// driver at all, which is why the DB collectors had no crash coverage.
+	//
+	// A source with neither a generator nor a database, such as an
+	// Elasticsearch endpoint the case seeds, states its count as
+	// correctness.min_received, as a database case may.
 	n := tc.Generator.TotalLines
 	if n <= 0 && tc.Database != nil {
 		n = tc.Database.ExpectedRows
-		if n <= 0 {
-			n = tc.Correctness.MinReceived
-		}
+	}
+	if n <= 0 && !tc.HasGenerator() {
+		n = tc.Correctness.MinReceived
 	}
 	if n <= 0 {
 		return results.RunResult{}, errors.New(f.totalLinesErr)
+	}
+	// The action may need the expected count (the refuse action does)
+	if f.expected != nil {
+		*f.expected = n
 	}
 	// Clamp: at an expected total of 1 the midpoint is 0, so the "half received"
 	// condition is already true and the crash lands before any row arrives.
@@ -2609,8 +2622,13 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 		expectedSent = n
 	}
 
-	// Drain until the receiver count stabilizes (drainReceiver)
+	// Drain until the receiver count stabilizes (drainReceiver): every
+	// receiver's, when there are several
 	poll := func() (int64, error) {
+		if tc.MultiReceiver() {
+			agg, _, err := r.aggregateReceivers(orch.ReceiverMetricsPorts(), 10*time.Second)
+			return agg.LinesReceived, err
+		}
 		rm, err := r.queryReceiverMetrics(metricsPort, 10*time.Second)
 		return rm.LinesReceived, err
 	}
@@ -2619,7 +2637,16 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 		return results.RunResult{}, err
 	}
 
-	recvMetrics, err := r.queryReceiverMetrics(metricsPort, 30*time.Second)
+	var recvMetrics ReceiverMetrics
+	var perReceiver []PerReceiverMetrics
+	if tc.MultiReceiver() {
+		recvMetrics, perReceiver, err = r.aggregateReceivers(orch.ReceiverMetricsPorts(), 30*time.Second)
+		if err == nil && len(perReceiver) != len(tc.Receivers) {
+			err = fmt.Errorf("read %d of the case's %d receivers", len(perReceiver), len(tc.Receivers))
+		}
+	} else {
+		recvMetrics, err = r.queryReceiverMetrics(metricsPort, 30*time.Second)
+	}
 	if err != nil {
 		return results.RunResult{}, fmt.Errorf("querying receiver metrics: %w", err)
 	}
@@ -2628,6 +2655,13 @@ func (r *Runner) runMidDeliveryAction(tc *config.TestCase, subject config.Subjec
 	sysCPUs, sysMemMB := getSystemInfo()
 
 	elapsed := time.Since(startTime).Seconds()
+
+	// Several receivers are judged each on its own: every one must hold every
+	// record, unless the case allows it loss (judgeReceivers). Their sum would
+	// pass a run whose one receiver got everything twice and the other nothing.
+	if tc.MultiReceiver() {
+		return r.finishMidDeliveryReceivers(tc, subject, configName, f, startTime, elapsed, n, genStats, recvMetrics, perReceiver, metrics, metricsCSVSrc, sysCPUs, sysMemMB)
+	}
 
 	// Loss is measured over the UNIQUE set when the receiver is tracking it.
 	//
@@ -2805,33 +2839,35 @@ func (r *Runner) kafkaInflightCrashFlow() midDeliveryFlow {
 // advances at cycle end with no per-object delivery commit, so recovery must
 // still lose nothing; duplicates from the crash-resistance replay + re-list are
 // reported, not failed.
+//
+// The case's mid_delivery.action picks the disruption: kill (the default),
+// restart (a graceful stop and start), or refuse (one HTTP receiver refuses for
+// a while, the subject running on). See inflightAction.
 func (r *Runner) runInflightCrashCorrectness(tc *config.TestCase, subject config.Subject) (results.RunResult, error) {
-	return r.runMidDeliveryAction(tc, subject, midDeliveryFlow{
+	var expected int64
+	watch := &refusalWatch{}
+	flow := midDeliveryFlow{
 		verdictLabel:  "in-flight crash correctness",
 		actionLog:     "SIGKILL subject (no graceful shutdown), then restart",
 		overDelivNote: "expected for a mid-delivery crash",
 		totalLinesErr: "persistence_inflight_crash_correctness requires generator.total_lines > 0 " +
-			"(or, for a database source, database.expected_rows / correctness.min_received)",
+			"(or, for a source with no generator, database.expected_rows / correctness.min_received)",
 		extraCleanup: []string{"bench-localstack", "bench-azurite", "bench-azure-init", "bench-database", "bench-database-init"},
-		action: func(orch orchestrator.Orchestrator) error {
-			if err := orch.KillServices("subject"); err != nil {
-				return fmt.Errorf("killing subject: %w", err)
-			}
-			// Settle before the subject restarts and re-lists from its cursor.
-			if err := sleepCtx(r.ctx, 3*time.Second); err != nil {
-				return fmt.Errorf("interrupted: %w", err)
-			}
-			// --no-deps: only the subject died. A plain `up subject` would also
-			// restart an already-completed database-init, whose CREATE DATABASE
-			// and seed_sql are not idempotent — the case then fails on
-			// `database "bench" already exists` instead of on the thing it
-			// tests. Invisible for the s3/azure cases, which have no init.
-			if err := orch.RestartServices("subject"); err != nil {
-				return fmt.Errorf("restarting subject: %w", err)
-			}
-			return nil
-		},
-	})
+		action:       r.inflightAction(tc, &expected, watch),
+		expected:     &expected,
+		refused:      watch,
+	}
+	switch tc.MidDeliveryAction() {
+	case config.MidDeliveryRestart:
+		flow.verdictLabel = "in-flight restart correctness"
+		flow.actionLog = "stop the subject gracefully, then start it again"
+		flow.overDelivNote = "a graceful stop may hand on records the restart reads again"
+	case config.MidDeliveryRefuse:
+		flow.verdictLabel = "receiver refusal correctness"
+		flow.actionLog = fmt.Sprintf("receiver %s refuses for %s", tc.MidDelivery.Receiver, tc.MidDeliveryRefusal())
+		flow.overDelivNote = "the subject sends again what the refusing receiver refused"
+	}
+	return r.runMidDeliveryAction(tc, subject, flow)
 }
 
 // runKafkaCertRotation verifies the subject's broker-cert handling over mTLS in

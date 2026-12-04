@@ -26,6 +26,9 @@ type PerReceiverMetrics struct {
 	Duplicates      int64
 	MalformedLines  int64
 	InvalidJSON     int64
+	// UniqueLines is how many distinct lines the receiver holds, when the case
+	// tracks them (config.TestCase.TracksUniqueLines).
+	UniqueLines int64
 }
 
 // aggregateReceivers fans /metrics queries out across every receiver host
@@ -65,6 +68,7 @@ func (r *Runner) aggregateReceivers(ports map[string]int, timeout time.Duration)
 			Duplicates:      m.Duplicates,
 			MalformedLines:  m.MalformedLines,
 			InvalidJSON:     m.InvalidJSONLines,
+			UniqueLines:     m.UniqueLines,
 		})
 		combined.LinesReceived += m.LinesReceived
 		combined.CutLines += m.CutLines

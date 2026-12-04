@@ -813,18 +813,21 @@ func (h *EndpointHealthcheck) IntervalOrDefault() string {
 	}
 	return "2s"
 }
+
 func (h *EndpointHealthcheck) TimeoutOrDefault() string {
 	if h != nil && h.Timeout != "" {
 		return h.Timeout
 	}
 	return "3s"
 }
+
 func (h *EndpointHealthcheck) RetriesOrDefault() int {
 	if h != nil && h.Retries > 0 {
 		return h.Retries
 	}
 	return 30
 }
+
 func (h *EndpointHealthcheck) StartPeriodOrDefault() string {
 	if h != nil && h.StartPeriod != "" {
 		return h.StartPeriod
@@ -1087,6 +1090,111 @@ type MidDeliveryConfig struct {
 	TriggerLog string `yaml:"trigger_log"`
 	// TriggerDelay is how long to wait after TriggerLog appears, e.g. "6s".
 	TriggerDelay string `yaml:"trigger_delay"`
+
+	// Action is what a persistence_inflight_crash_correctness case does at
+	// mid-delivery (MidDeliveryActions):
+	//   - "kill", the default: SIGKILL the subject, then start it again.
+	//   - "restart": stop the subject gracefully, as an operator restarts it,
+	//     waiting Grace, then start it again.
+	//   - "refuse": the receiver named Receiver refuses data for For, as a
+	//     destination that is down for a while does, while the subject runs on.
+	//     It must be an HTTP receiver of the case's `receivers:`: it answers
+	//     503 and keeps everything it took.
+	Action string `yaml:"action"`
+	// Receiver is the id of the receiver that refuses (action refuse).
+	Receiver string `yaml:"receiver"`
+	// For is how long the receiver refuses (action refuse), e.g. "60s".
+	For string `yaml:"for"`
+	// Grace is how long a graceful stop waits for the subject (action restart;
+	// 30s by default).
+	Grace string `yaml:"grace"`
+}
+
+// The actions a persistence_inflight_crash_correctness case may take at
+// mid-delivery (MidDeliveryConfig.Action).
+const (
+	MidDeliveryKill    = "kill"
+	MidDeliveryRestart = "restart"
+	MidDeliveryRefuse  = "refuse"
+)
+
+// MidDeliveryAction returns the case's mid-delivery action: kill when it names
+// none.
+func (tc *TestCase) MidDeliveryAction() string {
+	if tc.MidDelivery == nil || strings.TrimSpace(tc.MidDelivery.Action) == "" {
+		return MidDeliveryKill
+	}
+	return strings.TrimSpace(tc.MidDelivery.Action)
+}
+
+// MidDeliveryRefusal returns how long the refusing receiver refuses (action
+// refuse). Validate has checked the value.
+func (tc *TestCase) MidDeliveryRefusal() time.Duration {
+	if tc.MidDelivery == nil {
+		return 0
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(tc.MidDelivery.For))
+	if err != nil {
+		return 0
+	}
+	return d
+}
+
+// MidDeliveryGrace returns how long a graceful stop waits (action restart): 30s
+// when the case sets none. Validate has checked the value.
+func (tc *TestCase) MidDeliveryGrace() time.Duration {
+	if tc.MidDelivery == nil || strings.TrimSpace(tc.MidDelivery.Grace) == "" {
+		return 30 * time.Second
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(tc.MidDelivery.Grace))
+	if err != nil {
+		return 30 * time.Second
+	}
+	return d
+}
+
+// validateMidDeliveryAction checks the mid_delivery action settings. Only a
+// persistence_inflight_crash_correctness case takes an action other than its
+// type's own; a refusal needs an HTTP receiver of the case's `receivers:`, and
+// a time.
+func (tc *TestCase) validateMidDeliveryAction() error {
+	if tc.MidDelivery == nil {
+		return nil
+	}
+	md := tc.MidDelivery
+	action := tc.MidDeliveryAction()
+	switch action {
+	case MidDeliveryKill, MidDeliveryRestart, MidDeliveryRefuse:
+	default:
+		return fmt.Errorf("mid_delivery.action %q must be kill, restart or refuse", action)
+	}
+	if action != MidDeliveryKill && tc.Type != "persistence_inflight_crash_correctness" {
+		return fmt.Errorf("mid_delivery.action %q is only for persistence_inflight_crash_correctness cases; %s takes its own", action, tc.Type)
+	}
+	if raw := strings.TrimSpace(md.Grace); raw != "" {
+		if d, err := time.ParseDuration(raw); err != nil || d <= 0 {
+			return fmt.Errorf("mid_delivery.grace %q must be a positive duration", raw)
+		}
+	}
+	if action != MidDeliveryRefuse {
+		if md.Receiver != "" || md.For != "" {
+			return fmt.Errorf("mid_delivery.receiver and mid_delivery.for are only for action refuse")
+		}
+		return nil
+	}
+	if d, err := time.ParseDuration(strings.TrimSpace(md.For)); err != nil || d <= 0 {
+		return fmt.Errorf("mid_delivery.for %q must be a positive duration, how long the receiver refuses", md.For)
+	}
+	for _, rc := range tc.Receivers {
+		if rc.ID != md.Receiver {
+			continue
+		}
+		if rc.Mode != "http" {
+			return fmt.Errorf("mid_delivery.receiver %q must be an http receiver to refuse: only an HTTP receiver answers 503", md.Receiver)
+		}
+		return nil
+	}
+	return fmt.Errorf("mid_delivery.receiver %q is not one of the case's receivers", md.Receiver)
 }
 
 // MidDeliveryTrigger returns the configured log-anchored trigger, and whether
@@ -1219,6 +1327,12 @@ func (tc *TestCase) TracksUniqueLines() bool {
 		return true
 	}
 	if tc.UsesDatabase() && !tc.HasGenerator() {
+		return true
+	}
+	// A mid-delivery case with no generator and no database reads records an
+	// endpoint holds (an Elasticsearch or another store the case seeds). They
+	// carry their own markers, as a database's rows do.
+	if tc.IsMidDeliveryVerdictType() && !tc.HasGenerator() {
 		return true
 	}
 	// The shared-state driver counts loss and duplicates from unique lines, so
@@ -1395,6 +1509,9 @@ func (tc *TestCase) Validate() error {
 	}
 	if err := tc.validateRestartOptions(); err != nil {
 		return err
+	}
+	if err := tc.validateMidDeliveryAction(); err != nil {
+		return fmt.Errorf("case %q: %w", tc.Name, err)
 	}
 	if tc.SubjectDisk != nil {
 		if tc.SubjectDisk.Path == "" || tc.SubjectDisk.Size == "" {
@@ -2210,12 +2327,14 @@ func (h *HTTPSourceConfig) SenderContainerOrDefault() string {
 	}
 	return "bench-" + name
 }
+
 func (h *HTTPSourceConfig) SenderCtrlPortOrDefault() int {
 	if h != nil && h.SenderCtrlPort > 0 {
 		return h.SenderCtrlPort
 	}
 	return 9099
 }
+
 func (h *HTTPSourceConfig) SettleOrDefault() int {
 	if h == nil || h.SettleSeconds <= 0 {
 		return 60
@@ -2291,18 +2410,21 @@ func (c *ClickHouseTargetConfig) CHContainerOrDefault() string {
 	}
 	return "bench-" + name
 }
+
 func (c *ClickHouseTargetConfig) DatabaseOrDefault() string {
 	if c != nil && c.Database != "" {
 		return c.Database
 	}
 	return "bench"
 }
+
 func (c *ClickHouseTargetConfig) TableOrDefault() string {
 	if c != nil && c.Table != "" {
 		return c.Table
 	}
 	return "logs"
 }
+
 func (c *ClickHouseTargetConfig) SettleOrDefault() int {
 	if c == nil || c.SettleSeconds <= 0 {
 		return 60
@@ -2359,12 +2481,14 @@ func (c *MQTTTargetConfig) SubContainerOrDefault() string {
 	}
 	return "bench-" + name
 }
+
 func (c *MQTTTargetConfig) RecvFileOrDefault() string {
 	if c != nil && c.RecvFile != "" {
 		return c.RecvFile
 	}
 	return "/tmp/recv.txt"
 }
+
 func (c *MQTTTargetConfig) SettleOrDefault() int {
 	if c == nil || c.SettleSeconds <= 0 {
 		return 60
@@ -2422,6 +2546,7 @@ func (c *RedisSourceConfig) PubContainerOrDefault() string {
 	}
 	return "bench-" + name
 }
+
 func (c *RedisSourceConfig) SettleOrDefault() int {
 	if c == nil || c.SettleSeconds <= 0 {
 		return 60
@@ -2495,6 +2620,7 @@ func (c *EndpointSourceConfig) SenderContainerOrDefault() string {
 	}
 	return "bench-" + name
 }
+
 func (c *EndpointSourceConfig) SettleOrDefault() int {
 	if c == nil || c.SettleSeconds <= 0 {
 		return 60
@@ -2564,18 +2690,21 @@ func (c *HTTPVaultRotationConfig) SenderContainerOrDefault() string {
 	}
 	return "bench-" + name
 }
+
 func (c *HTTPVaultRotationConfig) CtrlPortOrDefault() int {
 	if c != nil && c.CtrlPort > 0 {
 		return c.CtrlPort
 	}
 	return 9099
 }
+
 func (c *HTTPVaultRotationConfig) SecretPathOrDefault() string {
 	if c != nil && c.SecretPath != "" {
 		return c.SecretPath
 	}
 	return "bench/http-tls"
 }
+
 func (c *HTTPVaultRotationConfig) SettleOrDefault() int {
 	if c == nil || c.SettleSeconds <= 0 {
 		return 60
@@ -3064,7 +3193,40 @@ type Configuration struct {
 	Env         map[string]string `yaml:"env"`
 }
 
+// ReceiverExpect is what one receiver of a mid-delivery case must hold
+// (CorrectnessConfig.PerReceiver).
+type ReceiverExpect struct {
+	// ExpectedLossPct is the most of the records this receiver may miss,
+	// counted by unique lines: the case's expected_loss_pct when unset. A
+	// receiver that is down while a source keeps nothing for it may lose some:
+	// 100 reports its count without judging it.
+	ExpectedLossPct *float64 `yaml:"expected_loss_pct"`
+	// MaxDuplicates is the most lines this receiver may get twice. Unset is no
+	// limit, as a crash re-delivers.
+	MaxDuplicates *int64 `yaml:"max_duplicates"`
+	// CompleteWhileRefusing requires this receiver to hold every record while
+	// the refusing receiver (mid_delivery action refuse) still refuses: the
+	// subject went on delivering to it while the other destination was down.
+	CompleteWhileRefusing bool `yaml:"complete_while_refusing"`
+}
+
+// ReceiverLossLimit returns the most loss receiver id may have: its own
+// expected_loss_pct, else the case's.
+func (c CorrectnessConfig) ReceiverLossLimit(id string) float64 {
+	if own, ok := c.PerReceiver[id]; ok && own.ExpectedLossPct != nil {
+		return *own.ExpectedLossPct
+	}
+	return c.ExpectedLossPct
+}
+
 type CorrectnessConfig struct {
+	// PerReceiver judges each receiver of a mid-delivery case with several
+	// (`receivers:`) on its own, keyed by the receiver's id. Every receiver
+	// must hold every record, counted by unique lines, unless its entry
+	// allows loss. A receiver the map does not name is held to the case's own
+	// expected_loss_pct.
+	PerReceiver map[string]ReceiverExpect `yaml:"per_receiver"`
+
 	ValidateDedup bool `yaml:"validate_dedup"`
 	// AllowOverDelivery permits duplicates in the correctness verdict for
 	// at-least-once transports (S3-via-SQS notifications, SQS, Kinesis) —
