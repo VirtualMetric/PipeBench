@@ -281,10 +281,11 @@ A single Go binary with no external dependencies.
 | `GENERATOR_TOTAL_LINES` | stop after N lines (overrides duration) | unset |
 | `GENERATOR_FORMAT` | `raw`, `syslog`, `json` | `raw` |
 | `GENERATOR_WARMUP` | pause before starting (let subject boot) | `5s` |
+| `GENERATOR_CLOSE_WAIT` | TCP mode: how long each connection waits, after its last line, for the subject to read to the end of the stream and close it; `0` closes at once | `60s` |
 
 **Behavior:**
 
-- TCP mode: dials `GENERATOR_TARGET`, writes `\n`-delimited lines at the configured rate.
+- TCP mode: dials `GENERATOR_TARGET`, writes `\n`-delimited lines at the configured rate. After its last line, each connection shuts down only its sending side and reads until the subject closes the connection, so a subject that pauses reading under backpressure still reads every line. If the subject has not closed the connection within `GENERATOR_CLOSE_WAIT`, the generator logs a warning and closes it anyway.
 - File mode: writes to the file path in `GENERATOR_TARGET`, appending lines.
 - HTTP mode: POSTs batches of lines to `GENERATOR_TARGET` URL.
 - Exits with code `0` on completion, `1` on fatal error.
