@@ -49,6 +49,10 @@ type config struct {
 	Reconnect        bool  // redial + resume each parallel connection after a transient break, instead of failing the run (opt-in; sink-bound perf cases where a saturated subject resets the socket)
 	SeqOffset        int64 // starting sequence number — set per worker by the parallel dispatcher so global sequences don't overlap across workers (otherwise each worker emits 0..perWorker, breaking the receiver-side dedup check)
 	ConnOffset       int   // global offset added to connection IDs — set by the harness in multi-generator mode so CONN= values from different generators never collide downstream
+	// CloseWait is how long a TCP connection waits, after its last line, for
+	// the subject to read to the end of the stream and close it
+	// (closeGracefully). 0 closes the connection at once.
+	CloseWait time.Duration
 
 	// File-rotation knobs (file mode only). Empty RotateMode = disabled.
 	RotateMode    string // "create" | "copytruncate" | "truncate"
@@ -372,6 +376,14 @@ func loadConfig() config {
 	}
 	cfg.Reconnect = getEnvBool("GENERATOR_RECONNECT", false)
 
+	closeWaitStr := getEnv("GENERATOR_CLOSE_WAIT", defaultCloseWait.String())
+	cw, err := time.ParseDuration(closeWaitStr)
+	if err != nil || cw < 0 {
+		fmt.Fprintf(os.Stderr, "generator: invalid GENERATOR_CLOSE_WAIT %q\n", closeWaitStr)
+		os.Exit(1)
+	}
+	cfg.CloseWait = cw
+
 	warmupStr := getEnv("GENERATOR_WARMUP", "5s")
 	w, err := time.ParseDuration(warmupStr)
 	if err == nil {
@@ -617,7 +629,7 @@ func runTCPSingle(cfg config, clock *sendClock) (int64, int64, error) {
 			return e
 		})
 		ferr := w.Flush()
-		_ = conn.Close()
+		endConn(conn, cfg.ConnOffset, cfg.CloseWait, werr, ferr)
 
 		totalSent += sent
 		totalBytes += bytes
@@ -678,14 +690,13 @@ func runTCPParallel(cfg config, clock *sendClock) (int64, int64, error) {
 				return
 			}
 
-			defer conn.Close()
-
 			w := bufio.NewWriterSize(conn, 256*1024)
 			sent, bytes, err := sendLinesConn(cfg, id+cfg.ConnOffset, 0, clock, func(line []byte) error {
 				_, werr := w.Write(line)
 				return werr
 			})
 			ferr := w.Flush()
+			defer endConn(conn, id+cfg.ConnOffset, cfg.CloseWait, err, ferr)
 			if isDurationTimeout(err) {
 				err = nil
 			}
@@ -770,7 +781,7 @@ func sendWorkerReconnect(cfg config, id int, clock *sendClock, initialConn net.C
 			return e
 		})
 		ferr := w.Flush()
-		_ = conn.Close()
+		endConn(conn, id, cfg.CloseWait, werr, ferr)
 		conn = nil
 		totalSent += sent
 		totalBytes += bytes
