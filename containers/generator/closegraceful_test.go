@@ -239,6 +239,60 @@ func TestAGracefulCloseStopsWaitingAtItsDeadline(t *testing.T) {
 	}
 }
 
+// TestATLSAlertIsHeldToTheCloseWait has a TLS subject that never reads, so the
+// socket buffers are full when the generator ends the stream, and its
+// close_notify alert cannot be written. crypto/tls would wait 5 s for the
+// alert. The generator must give up at its own, shorter close wait.
+func TestATLSAlertIsHeldToTheCloseWait(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ln := tls.NewListener(inner, &tls.Config{Certificates: []tls.Certificate{selfSignedCert(t)}})
+	defer ln.Close()
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.(*tls.Conn).Handshake()
+		<-release
+	}()
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // a test against its own certificate
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	// Fill the socket buffers: write until a write cannot finish.
+	buf := make([]byte, 64*1024)
+	for i := 0; ; i++ {
+		_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := conn.Write(buf); err != nil {
+			if !isDurationTimeout(err) {
+				t.Fatalf("write: %v", err)
+			}
+			break
+		}
+		if i > 10_000 {
+			t.Fatalf("the socket buffers never filled")
+		}
+	}
+
+	const wait = 300 * time.Millisecond
+	start := time.Now()
+	err = closeGracefully(conn, 0, wait)
+	took := time.Since(start)
+	if !errors.Is(err, errCloseWaitExpired) {
+		t.Errorf("closeGracefully: got %v, want errCloseWaitExpired", err)
+	}
+	if took > 2*time.Second {
+		t.Errorf("closeGracefully took %s, but its close wait is %s", took, wait)
+	}
+}
+
 // TestABrokenConnectionIsClosedAtOnce checks that a connection whose writes
 // failed is not waited on: the subject can read nothing more from it.
 func TestABrokenConnectionIsClosedAtOnce(t *testing.T) {
