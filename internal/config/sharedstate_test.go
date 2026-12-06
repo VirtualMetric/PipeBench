@@ -525,6 +525,29 @@ func TestRollingActionsTakeMinCopies(t *testing.T) {
 	}
 }
 
+// Only an embedded queue and a store cluster keep copies of their streams on
+// more than one replica. A rolling action waits for those copies, and in the
+// other modes there are none to wait for.
+func TestKeepsStreamCopies(t *testing.T) {
+	want := map[string]bool{
+		"":                          false,
+		SharedStateModeStateBus:     false,
+		SharedStateModeMemory:       false,
+		SharedStateModeEmbedded:     true,
+		SharedStateModeStoreCluster: true,
+	}
+	for mode, keeps := range want {
+		s := &SharedStateConfig{Mode: mode}
+		if got := s.KeepsStreamCopies(); got != keeps {
+			t.Errorf("KeepsStreamCopies in mode %q = %v, want %v", mode, got, keeps)
+		}
+	}
+	var none *SharedStateConfig
+	if none.KeepsStreamCopies() {
+		t.Error("a case without shared_state runs a state bus, which keeps no copies")
+	}
+}
+
 // The store_cluster mode is valid, and expects what the embedded mode
 // expects of the shared_state component. A store cluster runs no state bus. A
 // director released after 2.7.0 reports ok and names the store, and an older

@@ -2138,6 +2138,12 @@ func (run *ssRun) settleAfterLast() bool {
 	if !run.steps.settled("after the last replacement", deadline) {
 		return false
 	}
+	if !run.waitsForCopies() {
+		secs := time.Since(start).Seconds()
+		run.measures["settled_after_last_seconds"] = secs
+		fmt.Printf("    every replica rejoined and the set settled %.1fs after the last replacement was ready\n", secs)
+		return true
+	}
 	if _, short := run.waitCopiesCurrent(deadline); len(short) > 0 {
 		run.fail("after the rolling action, the streams' copies were not current within %ds: %s", run.ss.SettleOrDefault(), strings.Join(short, "; "))
 		return false
@@ -2146,6 +2152,16 @@ func (run *ssRun) settleAfterLast() bool {
 	run.measures["settled_after_last_seconds"] = secs
 	fmt.Printf("    every replica rejoined, the set settled and every stream's copies were current %.1fs after the last replacement was ready\n", secs)
 	return true
+}
+
+// waitsForCopies reports whether a rolling action waits for every stream's
+// copies to be current after each replacement: in a mode whose replicas keep
+// copies of the streams (an embedded queue or a store cluster), or when the
+// case sets min_copies. Each replica of a state bus keeps its own streams
+// alone, and names them for its own node, not for the member name its state
+// bus logs, so no replica would ever be found leading them.
+func (run *ssRun) waitsForCopies() bool {
+	return run.ss.KeepsStreamCopies() || run.ss.MinCopies > 0
 }
 
 // followersFirst returns the running replicas in the order a rolling action
@@ -2205,6 +2221,9 @@ func (run *ssRun) replaceOneInTurn(n int, how string, exits map[string]float64) 
 	}
 	if !settled {
 		return false
+	}
+	if !run.waitsForCopies() {
+		return true
 	}
 	// Settled also means that every stream has its copies again. The replica
 	// that replaced the ended one gets new copies of the streams, and until
