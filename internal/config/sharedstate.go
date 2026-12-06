@@ -655,6 +655,20 @@ func (s *SharedStateConfig) SharesBus() bool {
 	return s.ModeOrDefault() != SharedStateModeMemory
 }
 
+// KeepsStreamCopies reports whether the replicas' own bus keeps copies of its
+// streams on more than one replica: an embedded queue or a store cluster. With
+// a state bus, the replicas share their state through the store, and each
+// replica's own bus keeps its streams alone, so there are no copies to wait
+// for. A memory queue keeps none.
+func (s *SharedStateConfig) KeepsStreamCopies() bool {
+	switch s.ModeOrDefault() {
+	case SharedStateModeEmbedded, SharedStateModeStoreCluster:
+		return true
+	default:
+		return false
+	}
+}
+
 // The stores the replicas can keep their shared state in (Store).
 const (
 	SharedStateStoreAzureBlob = "azure_blob"
