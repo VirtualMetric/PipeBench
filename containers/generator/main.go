@@ -623,16 +623,21 @@ func runTCPSingle(cfg config, clock *sendClock) (int64, int64, error) {
 		// The new connection keeps the connection id, so it goes on numbering
 		// from the lines sent before it rather than from 0. Otherwise the
 		// receiver would count its lines as repeats of the earlier ones.
-		w := bufio.NewWriterSize(conn, 256*1024)
-		sent, bytes, werr := sendLinesConn(attempt, cfg.ConnOffset, totalSent, clock, func(line []byte) error {
+		// Only the lines that the connection took count as sent (takenLines),
+		// so a new connection sends again the lines that were still in the
+		// buffer when the old one broke.
+		taken := &takenLines{w: conn}
+		w := bufio.NewWriterSize(taken, 256*1024)
+		written, _, werr := sendLinesConn(attempt, cfg.ConnOffset, totalSent, clock, func(line []byte) error {
 			_, e := w.Write(line)
 			return e
 		})
 		ferr := w.Flush()
 		endConn(conn, cfg.ConnOffset, cfg.CloseWait, werr, ferr)
+		noteUnsent(cfg.ConnOffset, written, taken)
 
-		totalSent += sent
-		totalBytes += bytes
+		totalSent += taken.lines
+		totalBytes += taken.bytes
 
 		// Absolute conn deadline fired: clean exit (run budget consumed).
 		if isDurationTimeout(werr) || isDurationTimeout(ferr) {
@@ -690,13 +695,17 @@ func runTCPParallel(cfg config, clock *sendClock) (int64, int64, error) {
 				return
 			}
 
-			w := bufio.NewWriterSize(conn, 256*1024)
-			sent, bytes, err := sendLinesConn(cfg, id+cfg.ConnOffset, 0, clock, func(line []byte) error {
+			// Only the lines that the connection took count as sent (takenLines)
+			taken := &takenLines{w: conn}
+			w := bufio.NewWriterSize(taken, 256*1024)
+			written, _, err := sendLinesConn(cfg, id+cfg.ConnOffset, 0, clock, func(line []byte) error {
 				_, werr := w.Write(line)
 				return werr
 			})
 			ferr := w.Flush()
 			defer endConn(conn, id+cfg.ConnOffset, cfg.CloseWait, err, ferr)
+			noteUnsent(id+cfg.ConnOffset, written, taken)
+			sent, bytes := taken.lines, taken.bytes
 			if isDurationTimeout(err) {
 				err = nil
 			}
@@ -773,18 +782,20 @@ func sendWorkerReconnect(cfg config, id int, clock *sendClock, initialConn net.C
 			}
 		}
 
-		// Goes on numbering from the lines this worker sent before, as
-		// runTCPSingle does.
-		w := bufio.NewWriterSize(conn, 256*1024)
-		sent, bytes, werr := sendLinesConn(attempt, id, totalSent, clock, func(line []byte) error {
+		// Goes on numbering from the lines this worker sent before, and counts
+		// only the lines that the connection took, as runTCPSingle does.
+		taken := &takenLines{w: conn}
+		w := bufio.NewWriterSize(taken, 256*1024)
+		written, _, werr := sendLinesConn(attempt, id, totalSent, clock, func(line []byte) error {
 			_, e := w.Write(line)
 			return e
 		})
 		ferr := w.Flush()
 		endConn(conn, id, cfg.CloseWait, werr, ferr)
+		noteUnsent(id, written, taken)
 		conn = nil
-		totalSent += sent
-		totalBytes += bytes
+		totalSent += taken.lines
+		totalBytes += taken.bytes
 
 		// Absolute/inner deadline fired, or the attempt finished cleanly
 		// (duration elapsed / TotalLines hit): clean worker exit.
