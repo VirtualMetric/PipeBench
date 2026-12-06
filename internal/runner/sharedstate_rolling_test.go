@@ -250,3 +250,27 @@ func TestRollingKillHoldsTheStreamsToMinCopies(t *testing.T) {
 		t.Fatalf("without min_copies, the wait ended short: %q", short)
 	}
 }
+
+// TestAskAgainAsksUntilTheAnswerOrTheDeadline: a check that waits for /health
+// asks again until the answer is the one it wants or the deadline passes. A
+// zero deadline asks once.
+func TestAskAgainAsksUntilTheAnswerOrTheDeadline(t *testing.T) {
+	calls := 0
+	askAgain(context.Background(), time.Time{}, time.Millisecond, func() bool { calls++; return false })
+	if calls != 1 {
+		t.Fatalf("a zero deadline asked %d times, want once", calls)
+	}
+
+	calls = 0
+	askAgain(context.Background(), time.Now().Add(time.Minute), time.Millisecond, func() bool { calls++; return calls == 3 })
+	if calls != 3 {
+		t.Fatalf("asked %d times, want 3: it stops at the first wanted answer", calls)
+	}
+
+	calls = 0
+	start := time.Now()
+	askAgain(context.Background(), time.Now().Add(50*time.Millisecond), 10*time.Millisecond, func() bool { calls++; return false })
+	if calls < 2 || time.Since(start) > 5*time.Second {
+		t.Fatalf("asked %d times in %s, want it to ask again until the deadline and then stop", calls, time.Since(start))
+	}
+}

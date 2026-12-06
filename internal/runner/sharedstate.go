@@ -891,6 +891,14 @@ func (run *ssRun) healthOf(n int, label string) (status, message, overall string
 
 // checkHealthAll checks the shared_state component of every running replica.
 func (run *ssRun) checkHealthAll(label string) {
+	run.checkHealthAllUntil(label, time.Time{})
+}
+
+// checkHealthAllUntil checks the shared_state component of every running
+// replica, as checkHealthAll does, and asks a replica again every 3 seconds
+// until deadline while its /health does not report what the case expects. A
+// zero deadline asks each replica once.
+func (run *ssRun) checkHealthAllUntil(label string, deadline time.Time) {
 	got := map[string]string{}
 	for _, rep := range run.replicas {
 		if !run.running[rep.N] {
@@ -900,7 +908,12 @@ func (run *ssRun) checkHealthAll(label string) {
 		if rep.N == run.bad {
 			want = []string{run.ss.BadHealthOrDefault()}
 		}
-		status, message, overall, ok := run.healthOf(rep.N, label)
+		var status, message, overall string
+		var ok bool
+		askAgain(run.r.ctx, deadline, 3*time.Second, func() bool {
+			status, message, overall, ok = run.healthOf(rep.N, label)
+			return ok && slices.Contains(want, status)
+		})
 		if !ok {
 			run.fail("%s: /health of %s did not answer: %s", label, rep.Service, message)
 			continue
@@ -915,6 +928,16 @@ func (run *ssRun) checkHealthAll(label string) {
 	run.measures[label+"_health"] = got
 	if run.ss.ModeOrDefault() == config.SharedStateModeStoreCluster {
 		run.checkStoreClusterAll(label)
+	}
+}
+
+// askAgain calls ask until it reports true, the deadline passes or ctx ends,
+// and waits every between calls. A zero deadline calls ask once.
+func askAgain(ctx context.Context, deadline time.Time, every time.Duration, ask func() bool) {
+	for !ask() {
+		if deadline.IsZero() || time.Now().After(deadline) || sleepCtx(ctx, every) != nil {
+			return
+		}
 	}
 }
 

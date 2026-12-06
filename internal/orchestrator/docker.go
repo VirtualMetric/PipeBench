@@ -1388,7 +1388,12 @@ services:
     container_name: "bench-minio"
     hostname: "minio"
     networks: [bench]
-    command: ["server", "/data"]
+    # A fixed console port. Without one MinIO picks a random port for its web
+    # console at start, and exits when that port turns out to be taken
+    # ("Unable to initialize console server: Specified port is already in
+    # use"). Its name then no longer resolves on the bench network, and
+    # minio-init can only report that it found no host.
+    command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: "{{ .MinioRootUser }}"
       MINIO_ROOT_PASSWORD: "{{ .MinioRootPassword }}"

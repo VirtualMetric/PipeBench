@@ -270,6 +270,10 @@ func TestSharedStateComposeRendersOtherStores(t *testing.T) {
 		if deps, _ := services["subject-1"]["depends_on"].(map[string]any); deps["minio-init"] == nil {
 			t.Error("subject-1 does not wait for minio-init")
 		}
+		// A random console port can be taken, and MinIO then exits at start.
+		if cmd, _ := services["minio"]["command"].([]any); !slices.Contains(cmd, any("--console-address")) {
+			t.Errorf("minio command = %v, want a fixed --console-address", cmd)
+		}
 	})
 	t.Run("redis", func(t *testing.T) {
 		services := render(t, func(tc *config.TestCase) {

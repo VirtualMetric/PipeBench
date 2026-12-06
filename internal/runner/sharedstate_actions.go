@@ -2425,7 +2425,12 @@ func (run *ssRun) moveAcrossCutLink() {
 	}
 	restore()
 	run.checkSettled("after the move", earliest(time.Now().Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline))
-	run.checkHealthAll("after")
+	// A replica renews its membership only once every other replica has
+	// answered its heartbeat, so the replicas on both sides of the cut report
+	// shared_state degraded until a heartbeat round has gone over the restored
+	// link. The check waits up to settle_seconds for that, rather than reading
+	// /health once as soon as the devices settle.
+	run.checkHealthAllUntil("after", earliest(time.Now().Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline))
 }
 
 // pickMoveDevice chooses the device move_across_cut_link moves: the first of
