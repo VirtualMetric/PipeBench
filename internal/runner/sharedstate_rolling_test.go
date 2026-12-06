@@ -110,13 +110,13 @@ func rollingRun(ss *config.SharedStateConfig, steps *fakeSteps) *ssRun {
 }
 
 // TestRollingKillWaitsForTheCopiesBeforeTheNextKill: after each replacement, a
-// rolling kill waits for the set to settle and then for every stream's copies
-// to be current in two rounds of reads in a row, before it ends the next
-// replica (VM-9219). When the copies are not current within settle_seconds, it
-// ends no other replica.
+// rolling kill in a mode whose replicas keep copies of the streams waits for the
+// set to settle and then for every stream's copies to be current in two rounds
+// of reads in a row, before it ends the next replica (VM-9219). When the copies
+// are not current within settle_seconds, it ends no other replica.
 func TestRollingKillWaitsForTheCopiesBeforeTheNextKill(t *testing.T) {
 	steps := &fakeSteps{short: 2}
-	run := rollingRun(&config.SharedStateConfig{SettleSeconds: 30}, steps)
+	run := rollingRun(&config.SharedStateConfig{Mode: config.SharedStateModeStoreCluster, SettleSeconds: 30}, steps)
 	run.rollingReplace("kill")
 	if len(run.errs) != 0 {
 		t.Fatalf("the rolling kill failed: %v", run.errs)
@@ -128,7 +128,7 @@ func TestRollingKillWaitsForTheCopiesBeforeTheNextKill(t *testing.T) {
 	}
 
 	steps = &fakeSteps{short: -1}
-	run = rollingRun(&config.SharedStateConfig{SettleSeconds: 1}, steps)
+	run = rollingRun(&config.SharedStateConfig{Mode: config.SharedStateModeStoreCluster, SettleSeconds: 1}, steps)
 	run.rollingReplace("kill")
 	if len(run.errs) != 1 || !strings.Contains(run.errs[0], "S has 1 current copies of 2") {
 		t.Fatalf("errs = %q, want the stream that stayed short", run.errs)
@@ -144,7 +144,7 @@ func TestRollingKillWaitsForTheCopiesBeforeTheNextKill(t *testing.T) {
 // rejoined, the set settled, and every stream's copies current.
 func TestRollingKillOnReadyWaitsForReadyThenSettlesOnce(t *testing.T) {
 	steps := &fakeSteps{ready: true, short: 1}
-	run := rollingRun(&config.SharedStateConfig{SettleSeconds: 30, NextOnReadyPort: 15552}, steps)
+	run := rollingRun(&config.SharedStateConfig{Mode: config.SharedStateModeStoreCluster, SettleSeconds: 30, NextOnReadyPort: 15552}, steps)
 	run.rollingReplace("kill")
 	if len(run.errs) != 0 {
 		t.Fatalf("the rolling kill failed: %v", run.errs)
@@ -166,10 +166,45 @@ func TestRollingKillOnReadyWaitsForReadyThenSettlesOnce(t *testing.T) {
 	}
 
 	steps = &fakeSteps{ready: true, short: -1}
-	run = rollingRun(&config.SharedStateConfig{SettleSeconds: 1, NextOnReadyPort: 15552}, steps)
+	run = rollingRun(&config.SharedStateConfig{Mode: config.SharedStateModeStoreCluster, SettleSeconds: 1, NextOnReadyPort: 15552}, steps)
 	run.rollingReplace("kill")
 	if len(run.errs) != 1 || !strings.Contains(run.errs[0], "after the rolling action, the streams' copies were not current") {
 		t.Fatalf("errs = %q, want the copies that were not current after the last replacement", run.errs)
+	}
+}
+
+// TestRollingActionInAStateBusWaitsForNoCopies: each replica of a state bus
+// keeps its own streams alone, so a rolling action there waits for the set to
+// settle, and not for stream copies that no replica would be found leading. A
+// case that sets min_copies still gets the wait.
+func TestRollingActionInAStateBusWaitsForNoCopies(t *testing.T) {
+	steps := &fakeSteps{short: -1}
+	run := rollingRun(&config.SharedStateConfig{SettleSeconds: 1}, steps)
+	run.rollingReplace("kill")
+	if len(run.errs) != 0 {
+		t.Fatalf("the rolling kill failed: %v", run.errs)
+	}
+	want := "order|end 2 kill|replace 2|settled after killing subject-2|" +
+		"end 1 kill|replace 1|settled after killing subject-1|health after"
+	if got := strings.Join(steps.calls, "|"); got != want {
+		t.Fatalf("the rolling kill did\n%s\nwant\n%s", got, want)
+	}
+
+	steps = &fakeSteps{ready: true, short: -1}
+	run = rollingRun(&config.SharedStateConfig{SettleSeconds: 1, NextOnReadyPort: 15552}, steps)
+	run.rollingReplace("kill")
+	if len(run.errs) != 0 {
+		t.Fatalf("the rolling kill on ready failed: %v", run.errs)
+	}
+	if got := strings.Join(steps.calls, "|"); strings.Contains(got, "copies") {
+		t.Fatalf("the rolling kill on ready read the copies in a state bus: %s", got)
+	}
+
+	steps = &fakeSteps{short: -1}
+	run = rollingRun(&config.SharedStateConfig{SettleSeconds: 1, MinCopies: 2}, steps)
+	run.rollingReplace("kill")
+	if len(run.errs) != 1 || !strings.Contains(run.errs[0], "copies were not current") {
+		t.Fatalf("errs = %q, want a state-bus case with min_copies to wait for the copies", run.errs)
 	}
 }
 
