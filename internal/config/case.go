@@ -2261,6 +2261,12 @@ func (tc *TestCase) validateHTTPSource() error {
 // drives TCP into the director's clickhouse target (HTTP JSONEachRow) writing to a
 // real clickhouse-server endpoint; the driver creates the table then verifies the
 // row count by SQL.
+//
+// A case that tracks unique lines (correctness.validate_dedup) is also judged by
+// the number of different values in the table's `message` column, which must
+// equal ExpectRecords too. The row count alone passes a run that lost rows and
+// stored as many others twice. So the table of such a case must keep each line
+// the generator sent in a column named `message`, as the default table does.
 type ClickHouseTargetConfig struct {
 	// CHContainer is the endpoints container running clickhouse-server
 	// (default "clickhouse" → docker container "bench-clickhouse").
@@ -2276,6 +2282,8 @@ type ClickHouseTargetConfig struct {
 	// CreateTableSQL optionally overrides the default `(message, @timestamp, ts)`
 	// table DDL — used by custom-table cases to define columns the event JSON maps
 	// onto. Use {{TABLE}} as a placeholder for the fully-qualified db.table name.
+	// With correctness.validate_dedup, keep a `message` column that holds the
+	// generator's line: the driver counts its different values.
 	CreateTableSQL string `yaml:"create_table_sql"`
 	// RestartMidRun, when true, `docker restart`s the clickhouse-server container
 	// once mid-run (after the table exists and some rows have landed). The director's
