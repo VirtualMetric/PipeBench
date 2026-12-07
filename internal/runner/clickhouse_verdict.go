@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -12,10 +13,28 @@ type clickHouseCounts struct {
 	Rows int64
 	// Distinct is how many different messages the table holds, from
 	// SELECT uniqExact(message). The driver reads it only for a case that
-	// tracks unique lines.
+	// tracks unique lines, in the same statement as Rows, so that both
+	// describe the same rows.
 	Distinct int64
 	// DistinctErr is why Distinct could not be read, or nil.
 	DistinctErr error
+}
+
+// parseClickHouseCounts reads the one row that
+// SELECT count(), uniqExact(message) answers: the two counts, with a tab
+// between them.
+func parseClickHouseCounts(out string) (rows, distinct int64, err error) {
+	fields := strings.Fields(out)
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("clickhouse answered %q, want a row count and a count of different messages", out)
+	}
+	if rows, err = strconv.ParseInt(fields[0], 10, 64); err != nil {
+		return 0, 0, fmt.Errorf("clickhouse answered %q: %w", out, err)
+	}
+	if distinct, err = strconv.ParseInt(fields[1], 10, 64); err != nil {
+		return 0, 0, fmt.Errorf("clickhouse answered %q: %w", out, err)
+	}
+	return rows, distinct, nil
 }
 
 // judgeClickHouseTarget returns the reasons a clickhouse_target_correctness run

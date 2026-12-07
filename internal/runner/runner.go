@@ -7273,30 +7273,30 @@ func chExec(chContainer, query string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// chDistinctMessages returns how many different values the message column of
-// table holds. It asks up to three times, because one failed query should not
-// fail a run that took minutes.
-func (r *Runner) chDistinctMessages(chContainer, table string) (int64, error) {
-	var err error
+// chRowsAndDistinct returns the row count of table, and how many different
+// values its message column holds. One statement reads both, so both describe
+// the same rows. Read apart, a row that arrives between the two reads could
+// hide a copy: the row count would be from before it, and the count of
+// different messages from after. It asks up to three times, because one failed
+// query should not fail a run that took minutes.
+func (r *Runner) chRowsAndDistinct(chContainer, table string) (rows, distinct int64, err error) {
 	for try := 1; try <= 3; try++ {
 		if try > 1 {
 			// A run that is interrupted here stops in the caller, which
 			// looks at the context
 			if serr := sleepCtx(r.ctx, 2*time.Second); serr != nil {
-				return 0, serr
+				return 0, 0, serr
 			}
 		}
 		var out string
-		if out, err = chExec(chContainer, "SELECT uniqExact(message) FROM "+table); err != nil {
+		if out, err = chExec(chContainer, "SELECT count(), uniqExact(message) FROM "+table); err != nil {
 			continue
 		}
-		var n int64
-		if n, err = strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil {
-			return n, nil
+		if rows, distinct, err = parseClickHouseCounts(out); err == nil {
+			return rows, distinct, nil
 		}
-		err = fmt.Errorf("clickhouse answered %q: %w", out, err)
 	}
-	return 0, err
+	return 0, 0, err
 }
 
 // runClickHouseTargetCorrectness drives TCP into a director whose clickhouse target
@@ -7495,13 +7495,21 @@ func (r *Runner) runClickHouseTargetCorrectness(tc *config.TestCase, subject con
 
 	// A case that tracks unique lines is also judged by how many different
 	// messages the table holds: a run that lost rows and stored as many others
-	// twice has the expected row count too (judgeClickHouseTarget).
+	// twice has the expected row count too (judgeClickHouseTarget). Both counts
+	// come from one statement, and that row count replaces the one read above,
+	// so the verdict judges one state of the table.
 	counts := clickHouseCounts{Rows: finalCount}
 	unique := tc.TracksUniqueLines()
 	if unique {
-		counts.Distinct, counts.DistinctErr = r.chDistinctMessages(chContainer, fqTable)
+		rows, distinct, cerr := r.chRowsAndDistinct(chContainer, fqTable)
 		if err := r.ctx.Err(); err != nil {
 			return results.RunResult{}, fmt.Errorf("interrupted: %w", err)
+		}
+		if cerr != nil {
+			counts.DistinctErr = cerr
+		} else {
+			finalCount = rows
+			counts = clickHouseCounts{Rows: rows, Distinct: distinct}
 		}
 	}
 	reasons := judgeClickHouseTarget(expected, unique, counts)

@@ -106,6 +106,25 @@ func TestClickHouseVerdictFailsWhenTheDistinctCountCannotBeRead(t *testing.T) {
 	wantClickHouseReasons(t, judgeClickHouseTarget(1000, false, clickHouseCounts{Rows: 1000, DistinctErr: unread}))
 }
 
+// The two counts arrive as one row, with a tab between them. Anything else is
+// an error that carries what ClickHouse answered.
+func TestParseClickHouseCounts(t *testing.T) {
+	rows, distinct, err := parseClickHouseCounts("1000\t990\n")
+	if err != nil || rows != 1000 || distinct != 990 {
+		t.Fatalf("parsed (%d, %d, %v), want (1000, 990, nil)", rows, distinct, err)
+	}
+
+	for _, out := range []string{"", "1000", "1000\t990\t5", "many\t990", "1000\tmany"} {
+		_, _, err := parseClickHouseCounts(out)
+		if err == nil {
+			t.Fatalf("parsing %q gave no error", out)
+		}
+		if out != "" && !strings.Contains(err.Error(), strings.Fields(out)[0]) {
+			t.Fatalf("the error for %q is %q, which does not carry the answer", out, err)
+		}
+	}
+}
+
 // A case that does not track unique lines keeps the verdict and the wording it
 // had before the second check.
 func TestClickHouseVerdictWithoutUniqueLinesIsUnchanged(t *testing.T) {
