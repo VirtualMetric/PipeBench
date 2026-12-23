@@ -9,6 +9,7 @@ import (
 // and the fields that only they use.
 func TestQueueRestartActionsValidation(t *testing.T) {
 	zero, less := 0, -1
+	var lines int64 // the last generator's total_lines
 	for name, c := range map[string]struct {
 		change func(s *SharedStateConfig)
 		want   string
@@ -37,8 +38,12 @@ func TestQueueRestartActionsValidation(t *testing.T) {
 		"replace_and_grow without a standby replica": {func(s *SharedStateConfig) {
 			s.Action, s.Standby = SharedStateActionReplaceAndGrow, 0
 		}, "needs at least one"},
-		"starve_cpus with another action": {func(s *SharedStateConfig) { s.StarveCPUs = "0.1" }, "only used by the starve_leader action"},
-		"silence with another action":     {func(s *SharedStateConfig) { s.Silence = "all" }, "only used by the silence_leader action"},
+		"watch_seconds with total_lines": {func(s *SharedStateConfig) {
+			s.WatchSeconds, lines = 60, 1000
+		}, "remove total_lines"},
+		"total_lines without watch_seconds": {func(*SharedStateConfig) { lines = 1000 }, ""},
+		"starve_cpus with another action":   {func(s *SharedStateConfig) { s.StarveCPUs = "0.1" }, "only used by the starve_leader action"},
+		"silence with another action":       {func(s *SharedStateConfig) { s.Silence = "all" }, "only used by the silence_leader action"},
 		"max_lead_move_seconds with another action": {func(s *SharedStateConfig) {
 			s.MaxLeadMoveSeconds = 60
 		}, "only used by the silence_leader and starve_leader actions"},
@@ -48,7 +53,9 @@ func TestQueueRestartActionsValidation(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tc := sharedStateCase()
+			lines = 0
 			c.change(tc.SharedState)
+			tc.Generators[len(tc.Generators)-1].TotalLines = lines
 			err := tc.Validate()
 			if c.want == "" && err != nil {
 				t.Fatalf("the case was refused: %v", err)

@@ -431,7 +431,8 @@ type SharedStateConfig struct {
 	// WatchSeconds is how long the driver goes on watching the replicas under
 	// load once the action is over, before the final checks (default 0). A
 	// fault that comes minutes after an action needs it. The case fails when
-	// its generators or its timeout would end before the watch does.
+	// its generators or its timeout would end before the watch does. It is
+	// refused when a generator has total_lines, which can end the load sooner.
 	WatchSeconds int `yaml:"watch_seconds"`
 	// StarveCPUs is how much of a CPU starve_leader leaves the leader, such as
 	// "0.05". It must be less than the leader's own limit.
@@ -1237,6 +1238,9 @@ func (tc *TestCase) validateSharedState() error {
 	}
 	if s.MaxLeadMoveSeconds < 0 || s.StepPauseSeconds < 0 || s.WatchSeconds < 0 || (s.MaxQueueRestarts != nil && *s.MaxQueueRestarts < 0) {
 		return fmt.Errorf("case %q: shared_state.max_lead_move_seconds, step_pause_seconds, watch_seconds and max_queue_restarts must not be negative", tc.Name)
+	}
+	if s.WatchSeconds > 0 && slices.ContainsFunc(tc.AllGenerators(), func(g GeneratorConfig) bool { return g.TotalLines > 0 }) {
+		return fmt.Errorf("case %q: shared_state.watch_seconds needs load until the case's duration is over, and a generator with total_lines stops after that many lines: remove total_lines", tc.Name)
 	}
 	if s.MaxLeadMoveSeconds != 0 && s.Action != SharedStateActionSilenceLeader && s.Action != SharedStateActionStarveLeader {
 		return fmt.Errorf("case %q: shared_state.max_lead_move_seconds is only used by the silence_leader and starve_leader actions", tc.Name)
