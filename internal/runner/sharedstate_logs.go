@@ -160,6 +160,8 @@ const (
 	// ssFenced: the replica's bus stopped writing its streams, because another
 	// replica took them over or a write failed for good.
 	ssFenced
+	// ssQueueRestart: the replica's watchdog starts its message queue again.
+	ssQueueRestart
 )
 
 var (
@@ -202,6 +204,8 @@ func parseSSLine(text string) (kind ssKind, device int64, member string, ok bool
 		return ssBusStopped, 0, "", true
 	case strings.Contains(text, "this node can no longer write its streams"):
 		return ssFenced, 0, "", true
+	case strings.Contains(text, "Recovering the message queue: "):
+		return ssQueueRestart, 0, "", true
 	}
 	if m := reBusStarted.FindStringSubmatch(text); m != nil {
 		return ssBusStarted, 0, m[1], true

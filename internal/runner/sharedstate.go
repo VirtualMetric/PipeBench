@@ -222,6 +222,9 @@ type ssRun struct {
 	evidence          string
 	health            map[string]string
 
+	// actionAt is when the action began.
+	actionAt time.Time
+
 	errs     []string
 	measures map[string]any
 
@@ -1055,6 +1058,7 @@ func (run *ssRun) act() {
 	ss := run.ss
 	run.measures["action"] = sharedStateActionLabel(ss.Action)
 	run.countConfirmedBefore()
+	run.actionAt = time.Now()
 	switch ss.Action {
 	case config.SharedStateActionNone:
 	case config.SharedStateActionPlacement:
@@ -1112,7 +1116,16 @@ func (run *ssRun) act() {
 		run.slowStore()
 	case config.SharedStateActionSplitLeader:
 		run.splitLeader()
+	case config.SharedStateActionCutFollower:
+		run.cutFollower()
+	case config.SharedStateActionStarveLeader:
+		run.starveLeader()
+	case config.SharedStateActionSilenceLeader:
+		run.silenceLeader()
+	case config.SharedStateActionReplaceAndGrow:
+		run.replaceAndGrow()
 	}
+	run.watchAfterAction()
 }
 
 // countConfirmedBefore reads, for each stream that sets min_after_action, how
@@ -1549,6 +1562,7 @@ func (run *ssRun) analyse() {
 	run.countStoreCalls()
 	run.checkSecrets()
 	run.checkLogOnce()
+	run.checkQueueRestarts()
 }
 
 // checkStreams compares what each generator sent with what its receiver

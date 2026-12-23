@@ -125,6 +125,35 @@ const (
 	// replica still reaches the store and the senders. The others must lead
 	// without it, and it must stop leading. Then the links come back.
 	SharedStateActionSplitLeader = "split_leader"
+	// SharedStateActionCutFollower cuts the links between the leader and one
+	// other replica, both ways, for outage_seconds. Every other replica still
+	// reaches both, and all of them reach the store and the senders. Then the
+	// links come back.
+	SharedStateActionCutFollower = "cut_follower"
+	// SharedStateActionStarveLeader gives the leader's container only
+	// starve_cpus of a CPU for outage_seconds, as a host with too much work
+	// does, and then its own limit again.
+	SharedStateActionStarveLeader = "starve_leader"
+	// SharedStateActionSilenceLeader makes the leader leave the requests to
+	// its queue unanswered for outage_seconds, while its heartbeats go on, so
+	// that it keeps the lead. silence says whose requests. It needs a director
+	// built with fault points, whose environment names the switch's file in
+	// VMETRIC_FAULT_SILENCE.
+	SharedStateActionSilenceLeader = "silence_leader"
+	// SharedStateActionReplaceAndGrow replaces the leader with a new container
+	// on an empty disk and then starts the standby replicas one after the
+	// other, step_pause_seconds apart, as a container platform does that
+	// replaces a replica and then scales out.
+	SharedStateActionReplaceAndGrow = "replace_and_grow"
+)
+
+// What silence_leader makes the leader leave unanswered.
+const (
+	// SharedStateSilenceOthers is every request that another replica sent: the
+	// leader still answers its own client.
+	SharedStateSilenceOthers = "others"
+	// SharedStateSilenceAll is every request, its own client's among them.
+	SharedStateSilenceAll = "all"
 )
 
 var sharedStateActions = []string{
@@ -151,6 +180,10 @@ var sharedStateActions = []string{
 	SharedStateActionPauseReceivers,
 	SharedStateActionSlowStore,
 	SharedStateActionSplitLeader,
+	SharedStateActionCutFollower,
+	SharedStateActionStarveLeader,
+	SharedStateActionSilenceLeader,
+	SharedStateActionReplaceAndGrow,
 }
 
 // replacingActions are the actions that replace a replica with a new
@@ -165,6 +198,7 @@ var replacingActions = []string{
 	SharedStateActionRollingRestart,
 	SharedStateActionRollingKill,
 	SharedStateActionKillAll,
+	SharedStateActionReplaceAndGrow,
 }
 
 // SharedStateConfig describes the replicas of one serverless director that
@@ -254,8 +288,9 @@ type SharedStateConfig struct {
 	// OutageSeconds is how long pause_store pauses the store, how long
 	// isolate_replica keeps the replica off the network, how long
 	// scale_backlog and pause_receivers pause the receivers, how long
-	// slow_store slows the store down, and how long split_leader keeps the
-	// leader cut off from the others (default 30).
+	// slow_store slows the store down, how long split_leader and cut_follower
+	// keep the links cut, and how long starve_leader and silence_leader keep
+	// the leader short of CPU or silent (default 30).
 	OutageSeconds int `yaml:"outage_seconds"`
 	// OutageStreams are streams that must go on arriving while the store is
 	// away: their senders feed devices that keep no shared state.
@@ -388,6 +423,28 @@ type SharedStateConfig struct {
 	// port (probe.port in its config). 0: the action waits for the set to
 	// settle and for every stream's copies, as before.
 	NextOnReadyPort int `yaml:"next_on_ready_port"`
+	// MaxQueueRestarts is how many times one replica may start its message
+	// queue again from the start of the action to the end of the run, by the
+	// line that the director logs for each restart. A new container that
+	// replaces a replica is not a restart. Unset: not judged.
+	MaxQueueRestarts *int `yaml:"max_queue_restarts"`
+	// WatchSeconds is how long the driver goes on watching the replicas under
+	// load once the action is over, before the final checks (default 0). A
+	// fault that comes minutes after an action needs it.
+	WatchSeconds int `yaml:"watch_seconds"`
+	// StarveCPUs is how much of a CPU starve_leader leaves the leader, such as
+	// "0.05".
+	StarveCPUs string `yaml:"starve_cpus"`
+	// Silence is whose requests silence_leader makes the leader leave
+	// unanswered: "others" or "all".
+	Silence string `yaml:"silence"`
+	// MaxLeadMoveSeconds fails silence_leader and starve_leader when no other
+	// replica leads within this time of the start of the outage. 0 only
+	// reports the time.
+	MaxLeadMoveSeconds float64 `yaml:"max_lead_move_seconds"`
+	// StepPauseSeconds is how long replace_and_grow waits after each step
+	// before it takes the next one (default 0).
+	StepPauseSeconds int `yaml:"step_pause_seconds"`
 }
 
 // StateWriteToleranceOrDefault returns StateWriteToleranceSeconds, or a tenth
@@ -1029,7 +1086,8 @@ func (tc *TestCase) validateSharedState() error {
 	}
 	if len(s.OutageStreams) > 0 {
 		switch s.Action {
-		case SharedStateActionPauseStore, SharedStateActionIsolateReplica, SharedStateActionSlowStore, SharedStateActionSplitLeader:
+		case SharedStateActionPauseStore, SharedStateActionIsolateReplica, SharedStateActionSlowStore, SharedStateActionSplitLeader,
+			SharedStateActionCutFollower, SharedStateActionStarveLeader, SharedStateActionSilenceLeader:
 			// The driver counts the outage streams first 15 seconds into the
 			// outage, and judges their growth from there to its end.
 			if s.OutageOrDefault() < MinOutageForStreamsSeconds {
@@ -1047,6 +1105,22 @@ func (tc *TestCase) validateSharedState() error {
 	case SharedStateActionScaleOutIn:
 		if s.Standby < 1 {
 			return fmt.Errorf("case %q: shared_state.action scale_out_in needs a standby replica (shared_state.standby)", tc.Name)
+		}
+	case SharedStateActionReplaceAndGrow:
+		if s.Standby < 1 {
+			return fmt.Errorf("case %q: shared_state.action replace_and_grow starts the standby replicas after the replacement: it needs at least one (shared_state.standby)", tc.Name)
+		}
+	case SharedStateActionCutFollower:
+		if s.Replicas < 3 {
+			return fmt.Errorf("case %q: shared_state.action cut_follower needs three replicas: the leader, the replica that is cut off from it, and one that still reaches both", tc.Name)
+		}
+	case SharedStateActionStarveLeader:
+		if cpu, err := strconv.ParseFloat(s.StarveCPUs, 64); err != nil || cpu < 0.01 {
+			return fmt.Errorf("case %q: shared_state.action starve_leader needs shared_state.starve_cpus, a number of CPUs of at least 0.01, such as \"0.05\", got %q", tc.Name, s.StarveCPUs)
+		}
+	case SharedStateActionSilenceLeader:
+		if s.Silence != SharedStateSilenceOthers && s.Silence != SharedStateSilenceAll {
+			return fmt.Errorf("case %q: shared_state.action silence_leader needs shared_state.silence, others or all, got %q", tc.Name, s.Silence)
 		}
 	case SharedStateActionRevisionUpdate:
 		if s.Standby < 1 {
@@ -1153,6 +1227,21 @@ func (tc *TestCase) validateSharedState() error {
 		if cpu, err := strconv.ParseFloat(s.StoreCPULimit, 64); err != nil || cpu <= 0 {
 			return fmt.Errorf("case %q: shared_state.store_cpu_limit must be a number of CPUs above 0, such as \"2\", got %q", tc.Name, s.StoreCPULimit)
 		}
+	}
+	if s.StarveCPUs != "" && s.Action != SharedStateActionStarveLeader {
+		return fmt.Errorf("case %q: shared_state.starve_cpus is only used by the starve_leader action", tc.Name)
+	}
+	if s.Silence != "" && s.Action != SharedStateActionSilenceLeader {
+		return fmt.Errorf("case %q: shared_state.silence is only used by the silence_leader action", tc.Name)
+	}
+	if s.MaxLeadMoveSeconds < 0 || s.StepPauseSeconds < 0 || s.WatchSeconds < 0 || (s.MaxQueueRestarts != nil && *s.MaxQueueRestarts < 0) {
+		return fmt.Errorf("case %q: shared_state.max_lead_move_seconds, step_pause_seconds, watch_seconds and max_queue_restarts must not be negative", tc.Name)
+	}
+	if s.MaxLeadMoveSeconds != 0 && s.Action != SharedStateActionSilenceLeader && s.Action != SharedStateActionStarveLeader {
+		return fmt.Errorf("case %q: shared_state.max_lead_move_seconds is only used by the silence_leader and starve_leader actions", tc.Name)
+	}
+	if s.StepPauseSeconds != 0 && s.Action != SharedStateActionReplaceAndGrow {
+		return fmt.Errorf("case %q: shared_state.step_pause_seconds is only used by the replace_and_grow action", tc.Name)
 	}
 	if s.NextOnReadyPort != 0 {
 		if s.NextOnReadyPort < 1 || s.NextOnReadyPort > 65535 {
