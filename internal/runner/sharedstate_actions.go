@@ -1106,6 +1106,24 @@ func (run *ssRun) linkOutage(what string, faults map[linkKey]linkFault) (from, t
 		return time.Time{}, time.Time{}, false
 	}
 	links := newLinkFaults(run.r.opts.NettoolImage, network)
+	return run.outage(what, fromNow(func() error { return links.set(run.r.ctx, faults) }), links.restoreAll)
+}
+
+// fromNow makes put, which puts a fault in force, the begin of an outage that
+// starts when put returns.
+func fromNow(put func() error) func() (time.Time, error) {
+	return func() (time.Time, error) {
+		err := put()
+		return time.Now(), err
+	}
+}
+
+// outage puts a fault in force with begin, keeps it for outage_seconds and
+// takes it away with end, whatever happens in between. begin returns when the
+// fault came into force, by the driver's clock. Meanwhile outage samples
+// /health of every running replica and judges the outage streams. It returns
+// when the fault began and ended, and false when it could not be put in force.
+func (run *ssRun) outage(what string, begin func() (time.Time, error), end func(context.Context) error) (from, to time.Time, ok bool) {
 	restored := false
 	restore := func() {
 		if restored {
@@ -1114,21 +1132,21 @@ func (run *ssRun) linkOutage(what string, faults map[linkKey]linkFault) (from, t
 		restored = true
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if err := links.restoreAll(ctx); err != nil {
+		if err := end(ctx); err != nil {
 			run.fail("%s: taking the faults away: %v", what, err)
 		}
 	}
 	defer restore()
-	if err := links.set(run.r.ctx, faults); err != nil {
+	from, err := begin()
+	if err != nil {
 		run.fail("%s: %v (the outage did not happen)", what, err)
 		return time.Time{}, time.Time{}, false
 	}
-	from = time.Now()
 	run.measures["outage_from"] = from.UTC()
 	health := map[string]map[string]int{}
-	end := earliest(from.Add(time.Duration(run.ss.OutageOrDefault())*time.Second), run.deadline)
+	until := earliest(from.Add(time.Duration(run.ss.OutageOrDefault())*time.Second), run.deadline)
 	base := newOutageBaseline(from)
-	for time.Now().Before(end) {
+	for time.Now().Before(until) {
 		base.take(run.streamCounts)
 		for _, rep := range run.replicas {
 			if !run.running[rep.N] {
