@@ -224,6 +224,9 @@ type ssRun struct {
 
 	// actionAt is when the action began.
 	actionAt time.Time
+	// loadEnds is when the generators stop sending: the case's duration after
+	// they were started.
+	loadEnds time.Time
 
 	errs     []string
 	measures map[string]any
@@ -390,6 +393,7 @@ func (run *ssRun) drive() bool {
 	}
 
 	run.measures["generators_started"] = time.Now().UTC()
+	run.loadEnds = time.Now().Add(run.tc.DurationOrDefault(2 * time.Minute))
 	fmt.Println("  starting the generators…")
 	if err := run.orch.RestartServices("generator"); err != nil {
 		run.fail("starting the generators: %v", err)

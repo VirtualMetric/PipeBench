@@ -430,10 +430,11 @@ type SharedStateConfig struct {
 	MaxQueueRestarts *int `yaml:"max_queue_restarts"`
 	// WatchSeconds is how long the driver goes on watching the replicas under
 	// load once the action is over, before the final checks (default 0). A
-	// fault that comes minutes after an action needs it.
+	// fault that comes minutes after an action needs it. The case fails when
+	// its generators or its timeout would end before the watch does.
 	WatchSeconds int `yaml:"watch_seconds"`
 	// StarveCPUs is how much of a CPU starve_leader leaves the leader, such as
-	// "0.05".
+	// "0.05". It must be less than the leader's own limit.
 	StarveCPUs string `yaml:"starve_cpus"`
 	// Silence is whose requests silence_leader makes the leader leave
 	// unanswered: "others" or "all".

@@ -63,22 +63,65 @@ func TestLeadMoveProblem(t *testing.T) {
 }
 
 // A director without fault points never says that it took the switch, and a
-// line from before the switch was set says nothing about it.
+// line from before the switch was set says nothing about it. The outage starts
+// at the first line that says so, not when the driver reads it.
 func TestSilenceTaken(t *testing.T) {
 	t0 := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
-	lines := []ssLine{{At: t0, Text: silenceLine + "others"}, {At: t0.Add(time.Minute), Text: silenceLine + "off, 12 left unanswered"}}
+	off := t0.Add(time.Minute)
+	lines := []ssLine{
+		{At: t0, Text: silenceLine + "others"},
+		{At: off, Text: silenceLine + "off, 12 left unanswered"},
+		{At: off.Add(time.Second), Text: silenceLine + "off, 12 left unanswered"},
+	}
 	for _, c := range []struct {
 		value string
 		since time.Time
-		want  bool
+		want  time.Time
 	}{
-		{"others", t0, true},
-		{"others", t0.Add(time.Second), false},
-		{"off", t0.Add(time.Second), true},
-		{"all", t0, false},
+		{"others", t0, t0},
+		{"others", t0.Add(time.Second), time.Time{}},
+		{"off", t0.Add(time.Second), off},
+		{"all", t0, time.Time{}},
 	} {
-		if got := silenceTaken(lines, c.value, c.since); got != c.want {
+		if got := silenceTaken(lines, c.value, c.since); !got.Equal(c.want) {
 			t.Errorf("silenceTaken(%s, %v) = %v, want %v", c.value, c.since.Sub(t0), got, c.want)
+		}
+	}
+}
+
+// A CPU setting that is no lower than the leader's own limit starves nothing,
+// so the case must not pass with it.
+func TestStarveProblem(t *testing.T) {
+	for _, c := range []struct{ own, starve, want string }{
+		{"1", "0.05", ""},
+		{"0.5", "0.1", ""},
+		{"1", "1", "does not starve subject-1"},
+		{"1", "1.0", "does not starve subject-1"},
+		{"1", "2", "does not starve subject-1"},
+		{"1", "x", "comparing starve_cpus"},
+	} {
+		got := starveProblem("subject-1", c.own, c.starve)
+		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("starveProblem(%s, %s) = %q, want %q in it", c.own, c.starve, got, c.want)
+		}
+	}
+}
+
+// The replicas are watched under load for the whole time, or the case fails.
+func TestWatchProblem(t *testing.T) {
+	until := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		loadEnds, deadline time.Duration // after the end of the watch
+		want               string
+	}{
+		{0, 0, ""},
+		{time.Minute, 5 * time.Minute, ""},
+		{-time.Minute, 5 * time.Minute, "the generators stop 60s before"},
+		{time.Minute, -30 * time.Second, "the run's timeout comes 30s before"},
+	} {
+		got := watchProblem(until, until.Add(c.loadEnds), until.Add(c.deadline))
+		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("watchProblem(%v, %v) = %q, want %q in it", c.loadEnds, c.deadline, got, c.want)
 		}
 	}
 }

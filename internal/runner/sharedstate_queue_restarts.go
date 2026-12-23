@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -50,16 +51,35 @@ func (run *ssRun) starveLeader() {
 		run.fail("reading the CPU limit of %s: %v", rep.Service, err)
 		return
 	}
+	if why := starveProblem(rep.Service, own, run.ss.StarveCPUs); why != "" {
+		run.fail("%s", why)
+		return
+	}
 	fmt.Printf("  leaving %s (the leader) %s of a CPU for %ds…\n", rep.Service, run.ss.StarveCPUs, run.ss.OutageOrDefault())
 	run.measures["victim"] = map[string]any{"replica": rep.Service, "leader": true, "how": "starved of CPU"}
 	from, to, ok := run.outage("starving the leader of CPU",
-		func() error { return setContainerCPUs(run.r.ctx, rep.Container, run.ss.StarveCPUs) },
+		fromNow(func() error { return setContainerCPUs(run.r.ctx, rep.Container, run.ss.StarveCPUs) }),
 		func(ctx context.Context) error { return setContainerCPUs(ctx, rep.Container, own) })
 	if !ok {
 		return
 	}
 	run.recoverAfterOutage(from, to, rep.Container)
 	run.checkLeadMoved(from, to, rep)
+}
+
+// starveProblem says what is wrong with leaving service starve CPUs when its
+// own limit is own: a limit that is not lower starves nothing. It returns ""
+// when nothing is wrong.
+func starveProblem(service, own, starve string) string {
+	has, ownErr := strconv.ParseFloat(own, 64)
+	left, starveErr := strconv.ParseFloat(starve, 64)
+	if err := errors.Join(ownErr, starveErr); err != nil {
+		return fmt.Sprintf("comparing starve_cpus with the CPU limit of %s: %v", service, err)
+	}
+	if left >= has {
+		return fmt.Sprintf("starve_cpus %s does not starve %s, whose CPU limit is %s: it must be less", starve, service, own)
+	}
+	return ""
 }
 
 // containerCPUs returns a container's CPU limit as docker update takes it.
@@ -109,8 +129,11 @@ func (run *ssRun) silenceLeader() {
 	fmt.Printf("  %s (the leader) leaves the requests of %s unanswered for %ds…\n", rep.Service, run.ss.Silence, run.ss.OutageOrDefault())
 	run.measures["victim"] = map[string]any{"replica": rep.Service, "leader": true, "how": "silent to " + run.ss.Silence}
 	from, to, ok := run.outage("silencing the leader",
-		func() error { return run.setSilence(run.r.ctx, rep, run.ss.Silence) },
-		func(ctx context.Context) error { return run.setSilence(ctx, rep, "off") })
+		func() (time.Time, error) { return run.setSilence(run.r.ctx, rep, run.ss.Silence) },
+		func(ctx context.Context) error {
+			_, err := run.setSilence(ctx, rep, "off")
+			return err
+		})
 	if !ok {
 		return
 	}
@@ -119,32 +142,39 @@ func (run *ssRun) silenceLeader() {
 }
 
 // setSilence writes the switch, and waits until the director says that it took
-// it. A director without fault points never does.
-func (run *ssRun) setSilence(ctx context.Context, rep ssReplica, value string) error {
+// it. A director without fault points never does. It returns when the director
+// took it, by the driver's clock: another replica may lead before the driver
+// has read that line.
+func (run *ssRun) setSilence(ctx context.Context, rep ssReplica, value string) (time.Time, error) {
 	script := `test -n "$VMETRIC_FAULT_SILENCE" || { echo "VMETRIC_FAULT_SILENCE is not set" >&2; exit 1; }; printf %s "$1" > "$VMETRIC_FAULT_SILENCE"`
-	since := time.Now().Add(run.daemonSkew()).Add(-time.Second)
+	skew := run.daemonSkew()
+	since := time.Now().Add(skew).Add(-time.Second)
 	if out, err := exec.CommandContext(ctx, "docker", "exec", rep.Container, "sh", "-c", script, "sh", value).CombinedOutput(); err != nil {
-		return fmt.Errorf("writing the switch in %s: %w: %s", rep.Service, err, strings.TrimSpace(string(out)))
+		return time.Time{}, fmt.Errorf("writing the switch in %s: %w: %s", rep.Service, err, strings.TrimSpace(string(out)))
 	}
 	for deadline := time.Now().Add(15 * time.Second); ; {
 		if err := run.book.refresh(rep.Container); err != nil {
-			return fmt.Errorf("reading the log of %s: %w", rep.Service, err)
+			return time.Time{}, fmt.Errorf("reading the log of %s: %w", rep.Service, err)
 		}
-		if silenceTaken(run.book.all(rep.Container), value, since) {
-			return nil
+		if at := silenceTaken(run.book.all(rep.Container), value, since); !at.IsZero() {
+			return at.Add(-skew), nil
 		}
 		if time.Now().After(deadline) || sleepCtx(ctx, time.Second) != nil {
-			return fmt.Errorf("%s did not log %q after the switch was set: is it a build with fault points?", rep.Service, silenceLine+value)
+			return time.Time{}, fmt.Errorf("%s did not log %q after the switch was set: is it a build with fault points?", rep.Service, silenceLine+value)
 		}
 	}
 }
 
-// silenceTaken reports whether the director logged since since that it took
-// the switch's value.
-func silenceTaken(lines []ssLine, value string, since time.Time) bool {
-	return slices.ContainsFunc(lines, func(l ssLine) bool {
-		return !l.At.Before(since) && strings.Contains(l.Text, silenceLine+value)
-	})
+// silenceTaken returns the time of the first line from since on in which the
+// director says that it took the switch's value, or the zero time when there is
+// none.
+func silenceTaken(lines []ssLine, value string, since time.Time) time.Time {
+	for _, l := range lines {
+		if !l.At.Before(since) && strings.Contains(l.Text, silenceLine+value) {
+			return l.At
+		}
+	}
+	return time.Time{}
 }
 
 // checkLeadMoved keeps how long after the start of the outage another replica
@@ -229,18 +259,36 @@ func (run *ssRun) replaceAndGrow() {
 }
 
 // watchAfterAction leaves the replicas under load for watch_seconds, and then
-// checks that they are still settled and healthy.
+// checks that they are still settled and healthy. It fails the run at once when
+// the load or the run would end before the watch does.
 func (run *ssRun) watchAfterAction() {
 	if run.ss.WatchSeconds <= 0 || len(run.errs) > 0 {
 		return
 	}
+	watch := time.Duration(run.ss.WatchSeconds) * time.Second
+	if why := watchProblem(time.Now().Add(watch), run.loadEnds, run.deadline); why != "" {
+		run.fail("%s", why)
+		return
+	}
 	fmt.Printf("  watching the replicas for %ds…\n", run.ss.WatchSeconds)
-	until := earliest(time.Now().Add(time.Duration(run.ss.WatchSeconds)*time.Second), run.deadline)
-	if sleepCtx(run.r.ctx, time.Until(until)) != nil {
+	if sleepCtx(run.r.ctx, watch) != nil {
 		return
 	}
 	run.checkSettled("after the watch", earliest(time.Now().Add(time.Duration(run.ss.SettleOrDefault())*time.Second), run.deadline))
 	run.checkHealthAll("watched")
+}
+
+// watchProblem says why a watch that ends at until would not see the replicas
+// under load the whole time: the generators stop at loadEnds, and the run's time
+// is over at deadline. It returns "" when nothing is wrong.
+func watchProblem(until, loadEnds, deadline time.Time) string {
+	switch {
+	case until.After(loadEnds):
+		return fmt.Sprintf("the generators stop %.0fs before watch_seconds is over: give the case a longer duration or a shorter watch", until.Sub(loadEnds).Seconds())
+	case until.After(deadline):
+		return fmt.Sprintf("the run's timeout comes %.0fs before watch_seconds is over: give the run a longer timeout or the case a shorter watch", until.Sub(deadline).Seconds())
+	}
+	return ""
 }
 
 // checkQueueRestarts counts how often each replica started its message queue
@@ -248,6 +296,10 @@ func (run *ssRun) watchAfterAction() {
 func (run *ssRun) checkQueueRestarts() {
 	if run.actionAt.IsZero() {
 		return
+	}
+	// a queue may have started again since the final checks read the logs
+	for _, err := range run.refreshAll() {
+		run.fail("reading a replica's log for the count of its queue restarts: %v", err)
 	}
 	since := run.actionAt.Add(run.daemonSkew())
 	counts := map[string]int{}
