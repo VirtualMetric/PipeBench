@@ -195,3 +195,27 @@ func TestDescribeCopiesNamesTheShortStreamsForWanted(t *testing.T) {
 		}
 	}
 }
+
+// The streams' copies say nothing about the records that a node reports as being on that node
+// only. no_single_copies waits until no node reports any, and a wait that fails says which node
+// does.
+func TestNoSingleCopiesWaitsForTheRecordsOnOneNode(t *testing.T) {
+	h := parseNodeHealth(1, []byte(`{"node":"1","cluster":{"size":2,"meta_leader":"1","single_copy_records":7},
+		"jetstream":{"stream_detail":[{"name":"S","leader":"1","desired_replicas":2,"actual_replicas":2}]}}`))
+	wanted := copiesWant{copies: config.StepCopiesWanted}
+	want := stepCopiesWant(config.ScenarioStep{Do: "wait_copies", Copies: config.StepCopiesWanted, NoSingleCopies: true})
+	r := healthRound{Nodes: []nodeHealth{h}}
+	if !copiesCompleteFor(r, wanted) {
+		t.Fatal("the stream has both copies, and a wait without no_single_copies says it does not")
+	}
+	if copiesCompleteFor(r, want) {
+		t.Error("the copies count as complete while 7 records are on node 1 only")
+	}
+	if got := describeCopies(r, want); !strings.Contains(got, "7 records are on n1 only") {
+		t.Errorf("describeCopies = %q, want it to name the node that holds the records", got)
+	}
+	r.Nodes[0].SingleCopyRecords = 0
+	if !copiesCompleteFor(r, want) {
+		t.Error("no record is on one node only, and the wait goes on")
+	}
+}

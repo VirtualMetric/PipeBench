@@ -33,6 +33,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -323,6 +324,10 @@ type seqCheckResult struct {
 		// (0: not known)
 		MissingSentNs [][2]int64 `json:"missing_sent_ns,omitempty"`
 	} `json:"conns"`
+	// Quiet is set by the drain, not by the receiver: the drain ended because no
+	// new acknowledged line and no repeat had arrived for the quiet time
+	// (drainSeqCheck).
+	Quiet bool `json:"-"`
 }
 
 type receiverTimeline struct {
@@ -1837,12 +1842,13 @@ func (sr *scenarioRun) clusterIPHolders(ip string) []int {
 
 // stepCopiesWant is what a wait_copies step, or a rolling_restart with wait_copies, waits for.
 func stepCopiesWant(st config.ScenarioStep) copiesWant {
-	return copiesWant{copies: st.Copies, min: st.MinCopies}
+	return copiesWant{copies: st.Copies, min: st.MinCopies, noSingle: st.NoSingleCopies}
 }
 
 // waitCopies waits for a round that began after since in which the cluster is healthy and every
 // stream has the copies that st asks for (copiesCompleteFor), for up to within. With copies:
 // wanted, two rounds in a row must find it so (twiceInARow). It returns the last round it read.
+// With no_single_copies, no node may report a record that is on that node only either.
 // The wait reads streams and KV buckets only: the director's health report does not list
 // consumers, which keep copies of their own.
 func (sr *scenarioRun) waitCopies(st config.ScenarioStep, since time.Time, within time.Duration) (healthRound, bool, error) {
@@ -2328,6 +2334,9 @@ type scenarioReport struct {
 	// Receivers holds each receiver's counts in a case with several
 	// (`receivers:`). Every acknowledged line must reach each of them.
 	Receivers []receiverResult `json:"receivers,omitempty"`
+	// Queues is what each node still had to deliver after the drain, when lines
+	// were missing: it tells a line that waits from one that is lost.
+	Queues []nodeQueue `json:"queues,omitempty"`
 	// DuplicateRanges groups the lines that arrived twice, with when the
 	// first copy and the second copy arrived.
 	DuplicateRanges []duplicateRange `json:"duplicate_ranges,omitempty"`
@@ -2570,6 +2579,9 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	if sr.tc.MultiReceiver() {
 		rep.Receivers = recvResults
 	}
+	if slices.ContainsFunc(recvResults, receiverResult.missesLines) {
+		rep.Queues = queuesAfterDrain(sr.ctx, sr.containers, sr.active)
+	}
 	// A case can collect database rows beside the load: compare them now
 	// that the load has ended. The rows check stops the row writer first.
 	if sr.sc.Rows != nil {
@@ -2751,6 +2763,14 @@ func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, re
 		}
 		v.reasons = append(v.reasons, oneReceiverRepeatVerdict(recvResults, ex)...)
 	}
+	if said := describeQueues(rep.Queues, stillArriving(recvResults)); said != "" {
+		fmt.Printf("  %s\n", said)
+		if len(v.reasons) > 0 {
+			v.reasons = append(v.reasons, said)
+		} else {
+			sr.notes = append(sr.notes, said)
+		}
+	}
 	v.reasons = append(v.reasons, unparsedVerdict(recvResults, ex.MaxUnparsed)...)
 	if ex.MaxSplitBrainMs != nil && rep.Leadership.SplitBrainMs > *ex.MaxSplitBrainMs {
 		v.reasons = append(v.reasons, fmt.Sprintf("two nodes named themselves the leader for %s (max_split_brain_ms %d)",
@@ -2872,6 +2892,12 @@ type receiverResult struct {
 // ended. Only such counts are judged against the case's limits.
 func (r receiverResult) countsKnown() bool {
 	return r.Checked && r.Unread == ""
+}
+
+// missesLines reports whether acknowledged lines are missing in the receiver's
+// final counts.
+func (r receiverResult) missesLines() bool {
+	return r.countsKnown() && r.Missing > 0
 }
 
 // takeWorstReceiver puts the counts of the receiver that missed the most lines
@@ -3400,8 +3426,9 @@ func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool
 }
 
 // drainSeqCheck reads the receiver's sequence check until every acknowledged
-// line has arrived, until the count of arrived lines has not changed for
-// quiet, or until deadline. It returns the last check that succeeded.
+// line has arrived, until neither the count of arrived lines nor that of the
+// duplicates has changed for quiet, or until deadline. It returns the last check
+// that succeeded, with Quiet set when the drain ended because of quiet.
 // checked is false when no read succeeded at all, and err is then the last
 // error. The loss of such a run is unknown, not zero.
 //
@@ -3415,33 +3442,22 @@ func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool
 // When the lines carry try marks, the case counts the subject's repeats, and a
 // repeat can arrive after the last acknowledged line has: a retry stream that
 // waits, or a receiver that reads its destination once a poll. So then the
-// drain goes on once nothing is missing, until the count of duplicates has not
-// changed for quiet either.
+// drain goes on once nothing is missing, until quiet ends it.
 func drainSeqCheck(ctx context.Context, read func() (seqCheckResult, error), deadline time.Time, quiet, poll time.Duration) (check seqCheckResult, checked bool, err error) {
-	var lastReceived int64 = -1
+	var lastReceived, lastDuplicates int64 = -1, -1
 	quietSince := time.Now()
-	var lastDuplicates int64 = -1
-	var duplicatesSince time.Time
 	for {
 		c, readErr := read()
 		if readErr == nil {
 			check, checked, err = c, true, nil
-			if c.Missing == 0 {
-				if !c.TriesMarked {
-					return check, true, nil
-				}
-				if c.Duplicates != lastDuplicates {
-					lastDuplicates, duplicatesSince = c.Duplicates, time.Now()
-				} else if time.Since(duplicatesSince) > quiet {
-					return check, true, nil
-				}
-			} else {
-				lastDuplicates = -1
+			if c.Missing == 0 && !c.TriesMarked {
+				return check, true, nil
 			}
-			if c.ReceivedAcked != lastReceived {
-				lastReceived = c.ReceivedAcked
+			if c.ReceivedAcked != lastReceived || c.Duplicates != lastDuplicates {
+				lastReceived, lastDuplicates = c.ReceivedAcked, c.Duplicates
 				quietSince = time.Now()
 			} else if time.Since(quietSince) > quiet {
+				check.Quiet = true
 				return check, true, nil
 			}
 		} else {
