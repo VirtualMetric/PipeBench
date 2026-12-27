@@ -324,6 +324,9 @@ type seqCheckResult struct {
 		// (0: not known)
 		MissingSentNs [][2]int64 `json:"missing_sent_ns,omitempty"`
 	} `json:"conns"`
+	// Quiet is set by the drain, not by the receiver: the drain ended because no
+	// acknowledged line had arrived for the quiet time (drainSeqCheck).
+	Quiet bool `json:"-"`
 }
 
 type receiverTimeline struct {
@@ -2575,9 +2578,8 @@ func (sr *scenarioRun) finish() (scenarioReport, scenarioVerdict, error) {
 	if sr.tc.MultiReceiver() {
 		rep.Receivers = recvResults
 	}
-	if slices.ContainsFunc(recvResults, func(res receiverResult) bool { return res.countsKnown() && res.Missing > 0 }) {
-		round, _ := sr.probe.latest()
-		rep.Queues = queuesAfterDrain(sr.ctx, sr.containers, sr.active, round)
+	if slices.ContainsFunc(recvResults, receiverResult.missesLines) {
+		rep.Queues = queuesAfterDrain(sr.ctx, sr.containers, sr.active)
 	}
 	// A case can collect database rows beside the load: compare them now
 	// that the load has ended. The rows check stops the row writer first.
@@ -2760,7 +2762,7 @@ func (sr *scenarioRun) judgeAfterDrain(rep scenarioReport, gen *generatorAck, re
 		}
 		v.reasons = append(v.reasons, oneReceiverRepeatVerdict(recvResults, ex)...)
 	}
-	if said := describeQueues(rep.Queues); said != "" {
+	if said := describeQueues(rep.Queues, stillArriving(recvResults)); said != "" {
 		fmt.Printf("  %s\n", said)
 		if len(v.reasons) > 0 {
 			v.reasons = append(v.reasons, said)
@@ -2889,6 +2891,12 @@ type receiverResult struct {
 // ended. Only such counts are judged against the case's limits.
 func (r receiverResult) countsKnown() bool {
 	return r.Checked && r.Unread == ""
+}
+
+// missesLines reports whether acknowledged lines are missing in the receiver's
+// final counts.
+func (r receiverResult) missesLines() bool {
+	return r.countsKnown() && r.Missing > 0
 }
 
 // takeWorstReceiver puts the counts of the receiver that missed the most lines
@@ -3418,7 +3426,8 @@ func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool
 
 // drainSeqCheck reads the receiver's sequence check until every acknowledged
 // line has arrived, until the count of arrived lines has not changed for
-// quiet, or until deadline. It returns the last check that succeeded.
+// quiet, or until deadline. It returns the last check that succeeded, with Quiet
+// set when the drain ended because of quiet.
 // checked is false when no read succeeded at all, and err is then the last
 // error. The loss of such a run is unknown, not zero.
 //
@@ -3459,6 +3468,7 @@ func drainSeqCheck(ctx context.Context, read func() (seqCheckResult, error), dea
 				lastReceived = c.ReceivedAcked
 				quietSince = time.Now()
 			} else if time.Since(quietSince) > quiet {
+				check.Quiet = true
 				return check, true, nil
 			}
 		} else {

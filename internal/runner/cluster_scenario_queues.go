@@ -30,11 +30,15 @@ type nodeQueue struct {
 // run asks only when acknowledged lines are missing after the drain. A line that
 // still waits in a queue is late, and only one that is in no queue is lost.
 //
-// A message that a node is sending right now can be in neither count. The drain ends
-// only after a quiet time, or after the whole drain time, so nothing is on its way then
-// unless a receiver is still slow.
-func queuesAfterDrain(ctx context.Context, containers []string, active map[int]bool, round healthRound) []nodeQueue {
-	leaderless := leaderlessStreams(round)
+// It reads /health here, because the prober's last round can be older than the end of the
+// drain. And it reads it before /scale: a record that a node hands on between the two reads
+// then counts twice, instead of not at all.
+//
+// A message that a node is sending right now can be in neither count. So the verdict calls
+// a line lost only after a drain that ended with its quiet time (describeQueues).
+func queuesAfterDrain(ctx context.Context, containers []string, active map[int]bool) []nodeQueue {
+	round := readQueuesHealth(ctx, containers)
+	unled := streamsWithoutLeader(round)
 	var out []nodeQueue
 	for i, container := range containers {
 		n := i + 1
@@ -49,9 +53,9 @@ func queuesAfterDrain(ctx context.Context, containers []string, active map[int]b
 			q.Unknown = err.Error()
 		case !h.Reachable:
 			q.Unknown = "its /health did not answer"
-		case len(leaderless) > 0:
+		case len(unled) > 0:
 			// Only the leader of a stream counts what waits in it
-			q.Unknown = "these streams have no leader: " + strings.Join(leaderless, ", ")
+			q.Unknown = "no node says that it leads these streams: " + strings.Join(unled, ", ")
 		}
 		q.Waiting, q.SingleCopyRecords = waiting, h.SingleCopyRecords
 		out = append(out, q)
@@ -59,19 +63,9 @@ func queuesAfterDrain(ctx context.Context, containers []string, active map[int]b
 	return out
 }
 
-// leaderlessStreams lists the streams that a node reports without a leader.
-func leaderlessStreams(round healthRound) []string {
-	var out []string
-	for _, h := range round.Nodes {
-		for name, leader := range h.StreamLeaders {
-			if leader == "" && !slices.Contains(out, name) {
-				out = append(out, name)
-			}
-		}
-	}
-	slices.Sort(out)
-	return out
-}
+// readQueuesHealth reads every node's /health for queuesAfterDrain. It is a variable so
+// that a test can answer for the nodes.
+var readQueuesHealth = readHealthRound
 
 // readNodeQueue reads how many messages wait for a node, from /scale inside its
 // container. A director without a TLS certificate serves it on port 8080. It is a
@@ -107,9 +101,19 @@ func parseNodeQueue(raw []byte) (int64, error) {
 	return s.Backlog.Local, nil
 }
 
+// stillArriving reports whether lines can still have been on their way to a receiver that
+// misses some: the drain ran out of time before nothing new had arrived there for the
+// quiet time.
+func stillArriving(recvResults []receiverResult) bool {
+	return slices.ContainsFunc(recvResults, func(res receiverResult) bool {
+		return res.missesLines() && (res.SeqCheck == nil || !res.SeqCheck.Quiet)
+	})
+}
+
 // describeQueues says whether the missing lines are lost, or can still wait in a
-// queue. It says nothing when the run did not ask, because no line was missing.
-func describeQueues(qs []nodeQueue) string {
+// queue. With arriving, they can also be on their way to a receiver (stillArriving). It
+// says nothing when the run did not ask, because no line was missing.
+func describeQueues(qs []nodeQueue, arriving bool) string {
 	if len(qs) == 0 {
 		return ""
 	}
@@ -135,6 +139,9 @@ func describeQueues(qs []nodeQueue) string {
 		return said
 	case len(unknown) > 0:
 		return "it is not known whether the missing lines still wait in a queue or are lost: " + strings.Join(unknown, "; ")
+	case arriving:
+		return "it is not known whether the missing lines are still on their way or are lost: after the drain, nothing waited in any node's queue, " +
+			"but the drain ran out of time before a receiver that misses lines had been quiet for long enough"
 	}
 	return "after the drain, nothing waited in any node's queue, so the missing lines are lost"
 }
