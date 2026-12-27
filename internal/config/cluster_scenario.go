@@ -608,6 +608,11 @@ type ScenarioStep struct {
 	// makes a stream with one copy and raises it later, so a wait without a
 	// floor could pass on a single copy. 0 sets no floor.
 	MinCopies int `yaml:"min_copies"`
+	// NoSingleCopies, with copies: wanted, also waits until no node reports a record
+	// that is on that node only (cluster.single_copy_records). The streams' copies
+	// say nothing about these records. A case sets it before a kill, so that the kill
+	// is the only failure that it measures.
+	NoSingleCopies bool `yaml:"no_single_copies"`
 	// Leave is how much free space a fill_disk step leaves on the node's disk
 	// (default 1m).
 	Leave string `yaml:"leave"`
@@ -1635,6 +1640,7 @@ var stepFieldOwners = []struct {
 	{"wait_copies", func(s ScenarioStep) bool { return s.WaitCopies }, map[string]bool{"rolling_restart": true}},
 	{"copies", func(s ScenarioStep) bool { return s.Copies != "" }, map[string]bool{"wait_copies": true, "rolling_restart": true}},
 	{"min_copies", func(s ScenarioStep) bool { return s.MinCopies != 0 }, map[string]bool{"wait_copies": true, "rolling_restart": true}},
+	{"no_single_copies", func(s ScenarioStep) bool { return s.NoSingleCopies }, map[string]bool{"wait_copies": true, "rolling_restart": true}},
 	{"wait_copy_out", func(s ScenarioStep) bool { return s.WaitCopyOut != "" }, map[string]bool{"kill": true}},
 	{"leave", func(s ScenarioStep) bool { return s.Leave != "" }, map[string]bool{"fill_disk": true}},
 	{"disk_bps", func(s ScenarioStep) bool { return s.DiskBPS != "" }, map[string]bool{"slow_disk": true}},
@@ -1670,6 +1676,9 @@ func checkStepFieldOwners(st ScenarioStep) error {
 	}
 	if st.MinCopies != 0 && st.Copies != StepCopiesWanted {
 		return fmt.Errorf("min_copies applies only with copies: %s", StepCopiesWanted)
+	}
+	if st.NoSingleCopies && st.Copies != StepCopiesWanted {
+		return fmt.Errorf("no_single_copies applies only with copies: %s", StepCopiesWanted)
 	}
 	for _, o := range stepFieldOwners {
 		if o.set(st) && !o.actions[st.Do] {

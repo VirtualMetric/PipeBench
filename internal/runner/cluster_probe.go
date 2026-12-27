@@ -44,6 +44,9 @@ type healthDoc struct {
 		// restarted with nothing, and the member knows better (VM-9936). The
 		// director leaves it out while every member is ready.
 		MembersBehind []string `json:"members_behind"`
+		// SingleCopyRecords is how many records are on this node only. The
+		// director leaves it out while there are none.
+		SingleCopyRecords int64 `json:"single_copy_records"`
 	} `json:"cluster"`
 	JetStream *struct {
 		Streams                int `json:"streams"`
@@ -86,6 +89,9 @@ type nodeHealth struct {
 	// MembersBehind are the members that the node says are behind
 	// (cluster.members_behind).
 	MembersBehind []string `json:"members_behind,omitempty"`
+	// SingleCopyRecords is how many records the node says are on it only
+	// (cluster.single_copy_records).
+	SingleCopyRecords int64 `json:"single_copy_records,omitempty"`
 }
 
 // streamCopies is a stream's copies as one node reports them.
@@ -156,10 +162,13 @@ func (s streamCopies) currentOfWanted() int {
 	return currentCopies(s)
 }
 
-// copiesWant is what a wait for copies asks for (ScenarioStep.Copies and MinCopies).
+// copiesWant is what a wait for copies asks for (ScenarioStep.Copies, MinCopies and
+// NoSingleCopies).
 type copiesWant struct {
 	copies string // config.StepCopiesMembers (or "") or config.StepCopiesWanted
 	min    int    // with wanted, the fewest copies a stream may want
+	// noSingle asks that no node reports a record that is on that node only
+	noSingle bool
 }
 
 func (w copiesWant) wanted() bool { return w.copies == config.StepCopiesWanted }
@@ -188,7 +197,8 @@ func copiesComplete(r healthRound) bool {
 // MinCopies): with "wanted", each stream needs the copies that its leader wants, not one on every
 // member, by shortOfWanted's rule, and at least want.min of them. No node may say that a member is
 // behind. A cluster of named nodes that keeps 2 copies of each stream then counts as complete once
-// every stream has both, current and in the in-sync set.
+// every stream has both, current and in the in-sync set. With want.noSingle, no node may report
+// a record that is on that node only.
 func copiesCompleteFor(r healthRound, want copiesWant) bool {
 	streams := map[string]bool{}
 	led := map[string]bool{}
@@ -197,6 +207,9 @@ func copiesCompleteFor(r healthRound, want copiesWant) bool {
 			continue
 		}
 		if want.wanted() && len(h.MembersBehind) > 0 {
+			return false
+		}
+		if want.noSingle && h.SingleCopyRecords > 0 {
 			return false
 		}
 		for name, s := range h.Copies {
@@ -744,6 +757,7 @@ func parseNodeHealth(n int, raw []byte) nodeHealth {
 		h.Peers = doc.Cluster.PeersConnected
 		h.Reconfiguring = doc.Cluster.Reconfiguring
 		h.MembersBehind = doc.Cluster.MembersBehind
+		h.SingleCopyRecords = doc.Cluster.SingleCopyRecords
 	}
 	if doc.JetStream != nil {
 		h.UnderRepl = doc.JetStream.StreamsUnderReplicated
@@ -788,7 +802,8 @@ func describeRound(r healthRound) string {
 // streams it leads, and how many of those lack a copy by want's rule
 // (wait_copies, rolling_restart wait_copies). With copies: wanted, it also
 // names each short stream with its copies, the copies that are not current and
-// their lag, and the members that a node says are behind.
+// their lag, and the members that a node says are behind. With noSingle, it says
+// how many records are on one node only.
 func describeCopies(r healthRound, want copiesWant) string {
 	parts := make([]string, 0, len(r.Nodes))
 	var shortNames, behind []string
@@ -815,6 +830,9 @@ func describeCopies(r healthRound, want copiesWant) string {
 			parts = append(parts, fmt.Sprintf("n%d:leads %d streams, %d short of copies", h.Node, leads, short))
 			if want.wanted() && len(h.MembersBehind) > 0 {
 				behind = append(behind, fmt.Sprintf("n%d says these members are behind: %s", h.Node, strings.Join(h.MembersBehind, "; ")))
+			}
+			if want.noSingle && h.SingleCopyRecords > 0 {
+				behind = append(behind, fmt.Sprintf("%d records are on n%d only", h.SingleCopyRecords, h.Node))
 			}
 		}
 	}
