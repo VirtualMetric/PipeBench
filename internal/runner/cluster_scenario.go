@@ -325,7 +325,8 @@ type seqCheckResult struct {
 		MissingSentNs [][2]int64 `json:"missing_sent_ns,omitempty"`
 	} `json:"conns"`
 	// Quiet is set by the drain, not by the receiver: the drain ended because no
-	// acknowledged line had arrived for the quiet time (drainSeqCheck).
+	// new acknowledged line and no repeat had arrived for the quiet time
+	// (drainSeqCheck).
 	Quiet bool `json:"-"`
 }
 
@@ -3425,9 +3426,9 @@ func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool
 }
 
 // drainSeqCheck reads the receiver's sequence check until every acknowledged
-// line has arrived, until the count of arrived lines has not changed for
-// quiet, or until deadline. It returns the last check that succeeded, with Quiet
-// set when the drain ended because of quiet.
+// line has arrived, until neither the count of arrived lines nor that of the
+// duplicates has changed for quiet, or until deadline. It returns the last check
+// that succeeded, with Quiet set when the drain ended because of quiet.
 // checked is false when no read succeeded at all, and err is then the last
 // error. The loss of such a run is unknown, not zero.
 //
@@ -3441,31 +3442,19 @@ func withoutLoadVerdict(rep scenarioReport, ex config.ScenarioExpect, dedup bool
 // When the lines carry try marks, the case counts the subject's repeats, and a
 // repeat can arrive after the last acknowledged line has: a retry stream that
 // waits, or a receiver that reads its destination once a poll. So then the
-// drain goes on once nothing is missing, until the count of duplicates has not
-// changed for quiet either.
+// drain goes on once nothing is missing, until quiet ends it.
 func drainSeqCheck(ctx context.Context, read func() (seqCheckResult, error), deadline time.Time, quiet, poll time.Duration) (check seqCheckResult, checked bool, err error) {
-	var lastReceived int64 = -1
+	var lastReceived, lastDuplicates int64 = -1, -1
 	quietSince := time.Now()
-	var lastDuplicates int64 = -1
-	var duplicatesSince time.Time
 	for {
 		c, readErr := read()
 		if readErr == nil {
 			check, checked, err = c, true, nil
-			if c.Missing == 0 {
-				if !c.TriesMarked {
-					return check, true, nil
-				}
-				if c.Duplicates != lastDuplicates {
-					lastDuplicates, duplicatesSince = c.Duplicates, time.Now()
-				} else if time.Since(duplicatesSince) > quiet {
-					return check, true, nil
-				}
-			} else {
-				lastDuplicates = -1
+			if c.Missing == 0 && !c.TriesMarked {
+				return check, true, nil
 			}
-			if c.ReceivedAcked != lastReceived {
-				lastReceived = c.ReceivedAcked
+			if c.ReceivedAcked != lastReceived || c.Duplicates != lastDuplicates {
+				lastReceived, lastDuplicates = c.ReceivedAcked, c.Duplicates
 				quietSince = time.Now()
 			} else if time.Since(quietSince) > quiet {
 				check.Quiet = true

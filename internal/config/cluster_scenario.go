@@ -89,8 +89,8 @@ type ScenarioConfig struct {
 	// acknowledged line to arrive (default 180).
 	DrainSeconds int `yaml:"drain_seconds"`
 
-	// DrainQuietSeconds is how long the drain goes on with no new line at a
-	// receiver before it stops early (default 30, and 30 at the least). A
+	// DrainQuietSeconds is how long the drain goes on with no new line and no
+	// repeat at a receiver before it stops early (default 30, and 30 at the least). A
 	// receiver that updates its count only once a slow poll ends needs more.
 	// The S3 receiver lists the whole bucket and reads every new object on
 	// each poll: with about 70,000 objects of 1 KB, one poll took longer than
@@ -879,8 +879,8 @@ func (sc *ScenarioConfig) DrainOrDefault() time.Duration {
 	return time.Duration(sc.DrainSeconds) * time.Second
 }
 
-// DrainQuietOrDefault returns how long the drain goes on with no new line
-// before it stops early.
+// DrainQuietOrDefault returns how long the drain goes on with no new line and
+// no repeat before it stops early.
 func (sc *ScenarioConfig) DrainQuietOrDefault() time.Duration {
 	if sc == nil || sc.DrainQuietSeconds <= 0 {
 		return 30 * time.Second

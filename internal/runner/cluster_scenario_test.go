@@ -815,6 +815,46 @@ func TestDrainSeqCheckCountsLateRepeats(t *testing.T) {
 	}
 }
 
+// TestDrainSeqCheckGoesOnWhileRepeatsArrive checks that the quiet time begins again
+// with each repeat, whether lines are missing or not. Before, the time since the last
+// line that arrived for the first time ended the drain too, and the repeats that came
+// after it were not counted.
+func TestDrainSeqCheckGoesOnWhileRepeatsArrive(t *testing.T) {
+	for name, missing := range map[string]int64{"nothing is missing": 0, "lines are missing": 5} {
+		start := time.Now()
+		read := func() (seqCheckResult, error) {
+			c := seqCheckResult{Missing: missing, ReceivedAcked: 100 - missing, TriesMarked: true}
+			switch since := time.Since(start); {
+			case since >= 400*time.Millisecond:
+				c.Duplicates, c.Repeats = 30, 30
+			case since >= 200*time.Millisecond:
+				c.Duplicates, c.Repeats = 10, 10
+			}
+			return c, nil
+		}
+		c, checked, err := drainSeqCheck(context.Background(), read, time.Now().Add(time.Minute), 300*time.Millisecond, 5*time.Millisecond)
+		if !checked || err != nil || c.Repeats != 30 || !c.Quiet {
+			t.Errorf("%s: %d repeats, quiet %v, checked %v, err %v; want the 30 repeats that came until the last one, and quiet", name, c.Repeats, c.Quiet, checked, err)
+		}
+	}
+
+	// Repeats that never stop don't keep the drain going past its deadline
+	var n int64
+	endless := func() (seqCheckResult, error) {
+		n++
+		return seqCheckResult{ReceivedAcked: 100, TriesMarked: true, Duplicates: n, Repeats: n}, nil
+	}
+	deadline := time.Now().Add(100 * time.Millisecond)
+	c, checked, err := drainSeqCheck(context.Background(), endless, deadline, time.Minute, 5*time.Millisecond)
+	late := time.Since(deadline)
+	if !checked || err != nil || c.Quiet || c.Repeats != n {
+		t.Errorf("endless repeats: %d of %d repeats, quiet %v, checked %v, err %v; want all of them, and not quiet", c.Repeats, n, c.Quiet, checked, err)
+	}
+	if late < 0 || late > 2*time.Second {
+		t.Errorf("endless repeats: the drain ended %v after its deadline, want it to end there", late)
+	}
+}
+
 // TestTheCaseReportsTheRepeatsOfTheReceiverThatRepeatedMost checks the summary:
 // the case's repeats come from the receiver that repeated the most, not from the
 // one that missed the most.
